@@ -1,19 +1,28 @@
-**Both ZIPs passed archive-safety checks. The blocker is missing code dependencies—not extraction itself.**
+The ZIP contains the upload fixes, but **omits frontend dependencies those fixes now require**.
 
-To safely integrate and deploy them, I need:
+### Missing updates
 
-1. **Complete updated versions of these three files**, under `services/sttm-builder/`:
+All paths below are under `frontend/src/`:
 
-   | File | Required additions |
-   |---|---|
-   | `app/auth/custom_oauth.py` | `record_reader=` support in `delegated_session_guard()` |
-   | `app/agent_runtime/execution.py` | `record_progress()` and `record_execution_marker()` |
-   | `app/agent_tools/source_readiness.py` | `resolve_proposal_reference()` and `verified_source_columns=` support |
+| File | Required change |
+|---|---|
+| `features/tour/types/tour.types.ts` | Definitions for four new tour IDs: `new-mapping-sql-picker`, `new-mapping-excel-picker`, `new-mapping-sql-edit`, `new-mapping-upload-review`. |
+| `features/tour/constants/tour-targets.ts` | New `TOUR_TARGETS` entries referenced by the upload UI, such as `newMappingBack`, `newMappingSqlEditor`, and `newMappingSqlCopy`. |
+| `components/sql/types.ts` | Add the `copyTourTarget` property to `SqlEditorProps`. |
+| `components/sql/sql-editor.tsx` | Implement that property on the editor’s copy control—not just its type definition. |
 
-2. **Matching regression tests** and any further dependencies those implementations require.
+Include any associated tour content/registration files needed for those new tours to work.
 
-3. **A clear package baseline:** preferably one cumulative ZIP based on current GitHub `develop`, commit `42c4fb9`, containing both packages’ changes plus these prerequisites. Include a file/hash manifest and any intended deletions.
+### Existing changes that must be preserved
 
-These prerequisites are **not available on UAT either**. No additional credentials or permissions are needed from you.
+The supplied `features/sttm/store/sttm-builder-slice.ts` also removes existing:
+- Chat message timestamps.
+- Guards controlling conversation inclusion in saved snapshots.
 
-Once supplied, I can merge the changes while preserving DEV configuration, run focused checks, push `develop`, and monitor deployment.
+These should be retained when merging the upload fixes.
+
+### What to send
+
+**A corrected cumulative ZIP based on current GitHub `develop` commit `60555e5`**, including the dependencies above and preserving existing chat fixes.
+
+The current package produces **28 TypeScript diagnostics** against that branch. No additional credentials or permissions are needed; nothing has been pushed or deployed.
