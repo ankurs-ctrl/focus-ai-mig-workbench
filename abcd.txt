@@ -1,227 +1,64 @@
-## Overall conclusion
+I’ll trace mapping `6102` from the uploaded SQL through its saved rows and UI rendering to find why only 2 of 37 targets are mapped. I won’t run Auto-map or change the mapping.The upload did create and save **40 mapped SQL expressions**. The loss happened afterward, when the UI matched them against the selected target table: it kept only `FINSERV__STATUS__C` and `NAME`, then autosaved 35 blank target rows.
 
-**Deep Agent is enabled and can execute model calls, retain conversations, and retrieve mapping precedents. However, the tested Household workflow could not turn its research into a valid plan, so implementation and Auto-map never started.**
+The code rejects quoted mixed-case aliases such as `"BillingStreet"` when the target column is `BILLINGSTREET`. I’m separating those case-only mismatches from fields whose names genuinely differ or are absent from this target.**Confirmed: the upload succeeded, but the UI’s target-column matching discarded most imported mappings. This is a shared application defect—not a UAT sync issue.**
 
-The main problems are **continuation state handling, prerequisite recovery, source-design validation, and orchestration overhead**—not simply model speed.
+### What happened to mapping `6102`
+1. The original saved snapshot contains **40 mapped SQL expressions**.
+2. When target metadata loaded, the UI reconciled those expressions against the **37-column HOUSEHOLD target**.
+3. It removed **38 imported rows**, kept two, and added **35 blank target rows**.
+4. Autosave persisted that result—explaining your **2/37** display.
 
-These findings come from the deployed DEV tests and source at commit `60555e5`, backed by:
-- `FFP_HDP_DLAB_DB_DEV.SCH_STTM_METADATA.TBL_AGENT_RUNS`
-- `FFP_HDP_DLAB_DB_DEV.SCH_STTM_METADATA.TBL_AGENT_RUN_EVENTS`
+### Why only two survived
+Your SQL uses quoted aliases such as `"BillingStreet"`, `"OwnerId"` and `"Transaction_Firm__c"`. The physical target uses `BILLINGSTREET`, `OWNERID` and `TRANSACTION_FIRM__C`.
 
-## 1. What the error means—and exactly why it happened
+The matching code rejects these quoted case differences and **silently drops unmatched imported rows**:
+- `frontend/src/features/sttm/shared/mapping-row-recovery.ts:81–89`
+- `frontend/src/features/sttm/shared/mapping-row-recovery.ts:113–115`
 
-The displayed error was:
+`"FINSERV__STATUS__C"` matches exactly, while unquoted `Name` resolves to `NAME`. Those are precisely the two surviving rows.
 
-> “The verified analysis was preserved, but the supervisor could not submit the governed migration plan after focused recovery. No draft migration was executed.”
+### What needs fixing
+- Preserve unmatched imported expressions as editable instead of deleting them.
+- Resolve SQL output aliases to target columns safely, without globally changing quoted SQL identifiers.
+- Prevent metadata loading and autosave from replacing imported definitions with blanks.
 
-Its application error code is **`DEEP_PLAN_STALLED`**.
+There are also genuine schema differences—for example, `BillingStateCode` versus `BILLINGSTATE`, and shipping fields absent from this target. A case-handling fix alone would **not** guarantee 37/37 coverage.
 
-A “governed migration plan” here means a **structured plan that passes the application’s validation**, not merely a written explanation.
+**Your original SQL and all 40 initial definitions remain in snapshot history**, so recovery is possible. I haven’t changed anything.
 
-### The failure sequence
+Evidence: `FFP_HDP_DLAB_MIG_WORKBENCH_DB_UAT.SCH_STTM_METADATA.TBL_WORKSPACE_SNAPSHOTS` and `FFP_HDP_DLAB_MIG_WORKBENCH_DB_UAT.TARGET_TABLES.HOUSEHOLD`.
 
-1. **The initial Plan-mode run found the precedent.**  
-   It located **FT.Pitt HH Test V1**, mapping `2301`, targeting `FFP_HDP_DLAB_DB_DEV.SCH_CRM_TARGET.ACCOUNT_HH`.
 
-2. **It collected useful research.**  
-   It identified 17 target columns, six source tables, and the **Derived Active Accounts v3** CTE. It returned **zero FIR cards** for this preparation; the saved mapping was the important evidence source.
 
-3. **The source design did not pass validation.**  
-   Five supporting-table connections remained unresolved. Plan validation returned **`source_design_incomplete`**. The run ended with research findings rather than an approvable plan.
 
-4. **“Continue source research” created a new run.**  
-   It restored saved knowledge and reread the mapping graph, but it did **not** inspect the table contracts in that new run.
+I’ll check the latest Auto-map attempt for mapping `6102` and trace its failure without starting another run or changing the mapping.The Auto-map job failed during preparation, before any mapping batch ran. Its stack trace shows the CTE parser rejecting the uploaded script near `SET MigrationDataSchema`, then returning only a generic failure message to the UI.
 
-5. **Relationship verification rejected the request.**  
-   The specific error was **`join_contract_inspection_required`**:
+There’s also a scope issue: this attempt requested only the two checked rows—`NAME` and `FINSERV__STATUS__C`—not the 35 unmapped targets.**Confirmed: Auto-map failed while preparing the uploaded SQL—not while generating mappings.**
 
-   > “Inspect the exact table contracts before verifying these joins.”
+For mapping `6102`, job `d75eef98…` failed after approximately **12 seconds**, before any mapping batch ran.
 
-6. **Recovery did not complete the missing prerequisite.**  
-   After bounded recovery, no valid structured plan or executable workflow result existed. The application therefore emitted `DEEP_PLAN_STALLED` and stopped.
+### Why it failed
+The upload parser handles your script’s `SET` variables, `USE` statements, and final query. Auto-map instead passes the authored script into a stricter CTE parser that expects **one SQL statement**.
 
-**This was an application orchestration failure. These traces do not establish a Snowflake outage, authentication failure, or model-access failure.**
-
-Error-generation code:  
-`services/sttm-builder/app/agent_runtime/deepagents_runtime.py:3297–3328`
-
----
-
-## 2. Fix continuation’s handling of verified evidence
-
-**Observed:** The continuation restored **22 knowledge items**, but that did not populate the current run’s inspected-table state. Prepared-plan restoration is also restricted to the same run ID.
-
-**Why it matters:** The agent believes it has useful research, while the verification tool correctly considers a required prerequisite incomplete.
-
-**Required fix:**
-- Distinguish saved research from currently valid verification records.
-- On continuation, identify which contracts require reinspection and perform that step before join verification.
-- Reuse verification only when scope, authorization, contract version, and freshness checks make reuse valid.
-- Do not bypass the inspection guard or blindly mark restored knowledge as verified.
-
-**Acceptance test:** Continue research from a prior run and successfully reach join verification without an avoidable missing-inspection denial.
-
-References:
-- `services/sttm-builder/app/agent_tools/capability_registry.py:618–664`
-- `services/sttm-builder/app/agent_tools/capability_registry.py:1493–1508`
-- `services/sttm-builder/app/agent_tools/capability_registry.py:1641–1656`
-
-## 3. Make recovery execute the missing prerequisite
-
-**Observed:** Relationship verification explicitly identified missing inspections, yet the continuation failed without performing them.
-
-**Required fix:** Route recovery deterministically:
-
-> Missing contracts → inspect contracts → verify relationships → rebuild/validate plan.
-
-Recovery should not keep pushing plan submission while the prerequisites for submission remain unsatisfied.
-
-Bound retries by **new evidence or a repaired prerequisite**, not merely additional model turns.
-
-**Acceptance test:** Inject `join_contract_inspection_required` and verify that the next recovery action is contract inspection—not another premature submission.
-
-## 4. Preserve Plan mode when continuing research
-
-**Observed:** The original request persisted `run_mode=plan`; the continuation persisted `run_mode=auto`, although we did not explicitly switch modes.
-
-**Risk:** This breaks the requested “show me the plan, then implement” workflow. No unintended draft was created in this test, but the mode change is real.
-
-**Required fix:**
-- Carry the original execution mode through continuation actions.
-- Require an explicit user action to switch from Plan to execution.
-- Keep mode selection consistent between the UI and backend request.
-
-**Acceptance test:** “Continue source research” from Plan mode remains in Plan mode and cannot execute draft creation before approval.
-
-## 5. Reconcile precedent CTEs and joins into one consistent source design
-
-**Observed:** Deep Agent read the saved graph and recognized that the precedent contained a CTE with embedded joins. Nevertheless, its final candidate still had five unresolved supporting connections.
-
-**Required fix:**
-- Distinguish tables joined inside a CTE from tables requiring outer joins.
-- Carry aliases, projected columns, and join endpoints consistently into the candidate plan.
-- Verify whether each supporting table is necessary before requiring a connection.
-- Preserve useful column suggestions while resolving technical source-graph defects.
-
-**Important distinction:** Missing business certainty should not become an additional approval gate for editable drafts. But unresolved technical bindings must not be replaced with invented joins.
-
-The evidence proves that source-design validation failed; it does **not** yet identify every underlying CTE or alias-conversion defect.
-
-## 6. Make the final report reflect verified partial progress
-
-**Observed:** An execution event reported the Country join as auto-resolved:
-
-```sql
-ACCOUNT_35.ADDRESS1_COUNTRY = COUNTRY_CODES.COUNTRY_ALIAS
+The actual error was:
+```text
+ParseError: Invalid expression / Unexpected token.
+Line 6, Col: 23 — SET MigrationDataSchema …
+_Unproven: SQL did not parse completely.
 ```
 
-But the final report said **“No verified join path was recovered”** and still listed Country among unresolved connections.
+Relevant paths:
+- `services/sttm-builder/app/core/automap_cte_contract.py:153–158`
+- `services/sttm-builder/app/core/automap_deterministic.py:86–93`
 
-**Why:** Progress events and the final report use different representations. The report reads the retained plan-review candidate rather than deriving its state from the event stream.
+The exception handler then hides this detail behind “The Auto-map Agent job could not be completed.”
 
-**Required fix:**
-- Update one authoritative plan state after each verified relationship.
-- Clearly distinguish proposed, verified, and saved relationships.
-- Generate progress and final summaries from consistent state.
+### Another important detail
+This attempt selected **only `NAME` and `FINSERV__STATUS__C`**, the two already-mapped rows. It did **not** request the 35 unmapped targets.
 
-**Not proven:** That Snowflake lost a saved join. No draft mapping existed at this point.
+### Required correction
+Auto-map needs to consume the same normalized query and variable bindings as SQL upload, while preserving CTE validation and the original script. It should also return an actionable preparation error.
 
-References:
-- `services/sttm-builder/app/agent_tools/workbench.py:2430–2453`
-- `services/sttm-builder/app/agent_runtime/deepagents_runtime.py:1852–1950`
+This is **separate from the UI defect that discarded imported mappings**. Both need correction. I haven’t retried or changed anything.
 
-## 7. Reduce orchestration and persistence overhead
-
-| Measurement | Initial Plan | Continuation |
-|---|---:|---:|
-| Total elapsed | 15m 00s | 2m 28s |
-| Recorded input wait | 5m 33s | — |
-| **Active processing** | **9m 27s** | **2m 28s** |
-| Model execution | 83.6s | 19.4s |
-| Pre-model persistence waits | 46.8s | 16.0s |
-| Timed tools, excluding overlaps | 42.4s | 1.8s |
-
-**Model execution accounted for only about 15% and 13% of active time.**
-
-Other observations:
-- Seven table-contract inspections totalled approximately **1.2 seconds**.
-- Initial evidence preparation took **26.2 seconds**.
-- One focused plan-submission model call took **42.8 seconds**, then validation rejected the plan.
-- Delegated recovery consumed **36.5 seconds** without producing an approvable plan.
-- Simple conversational tests took **69 seconds and 48 seconds**, despite model execution taking about **22 seconds and 4 seconds**.
-
-**Required fix:**
-- Instrument queue wait, checkpoint reads/writes, authorization checks, trace flushes, knowledge persistence, and recovery transitions separately.
-- Avoid forcing optional knowledge persistence onto the critical path before model calls.
-- Batch redundant persistence operations where correctness permits.
-- Preserve mandatory durability and authorization guarantees.
-
-A substantial amount of elapsed time remains unattributed. **It would be inaccurate to label all of it slow SQL or lock contention.**
-
-Persistence-barrier reference:  
-`services/sttm-builder/app/agent_runs/trace_writer.py:81–114`
-
-## 8. Stop repeating work that adds no evidence
-
-**Observed:** Evidence preparation repeated, and the second preparation was explicitly marked as producing **no meaningful progress**.
-
-**Required fix:**
-- Reuse unchanged prepared evidence.
-- Detect identical inputs and repeated failures.
-- Retry only when something relevant changes.
-- Surface the exact unresolved dependency promptly instead of spending more model turns on the same candidate.
-
-Recorded input tokens were approximately **431,000** for the Plan run and **206,000** for continuation, accumulated across calls. These are not single-context sizes, but they reinforce the cost of repeated reasoning.
-
-## 9. Fix project-name inference and clarification loops
-
-This was independently reproduced in the earlier read-only test.
-
-**Observed:** “Use the Workbench project-list tool” was interpreted as a project named **Workbench**. The clarification “No specific project…” was then treated as another literal project name.
-
-**Required fix:**
-- Distinguish project discovery from selecting a destination project.
-- Do not infer a project name from phrases such as “project-list tool.”
-- Handle “no specific project” as a valid clarification.
-- Avoid repeating a failed interpretation without changing strategy.
-
-References:
-- `services/sttm-builder/app/agent_tools/workbench_knowledge.py:104–112`
-- `services/sttm-builder/app/agent_runtime/deepagents_runtime.py:2232–2267`
-
-## 10. Improve answer grounding and error messages
-
-**Observed answer-quality issues:**
-- Claimed Firm Values universally require explicit approval.
-- Presented join-cardinality validation as a universal guarantee of ordinary draft compilation.
-
-The inspected implementation did not support those broad claims. Required-value guards and some Deep source-preparation checks **do** exist; those should be described accurately rather than dismissed.
-
-**Required fix:**
-- Separate advice from enforced product behavior.
-- Ground product-specific claims in relevant documentation or tools.
-- Replace generic stall messages with the actual blocker.
-
-For this incident, a more useful message would be:
-
-> “Join verification was blocked because this continuation has not inspected the required table contracts. No draft was created.”
-
-## 11. Correct timestamp consistency
-
-**Observed:** Typed `COMPLETED_AT` values disagreed by six hours with explicit UTC completion timestamps in payloads and events.
-
-**Required fix:** Normalize timestamp serialization and conversion, then test round trips across session time zones. Record both event occurrence and persistence time.
-
-Otherwise, monitoring can report misleading durations or apparent gaps.
-
----
-
-## Recommended repair order
-
-1. **Continuation prerequisites, deterministic recovery, and Plan-mode preservation.**
-2. **CTE/join-state reconciliation and accurate final reporting.**
-3. **Timing instrumentation and persistence-path optimization.**
-4. **Project-name routing, grounded answers, and actionable errors.**
-5. **Timestamp consistency.**
-
-**Final test outcome:** research was retained, but no new test project or mapping was created, Auto-map never ran, and no final SQL was generated. The observed defects have been investigated—not fixed yet.
+Evidence: `FFP_HDP_DLAB_MIG_WORKBENCH_DB_UAT.SCH_STTM_METADATA.TBL_AUTO_MAP_JOBS` and logs from `FFP_HDP_DLAB_MIG_WORKBENCH_DB_UAT.SCH_STTM_METADATA.AI_WORKBENCH_OKTA_WEBAPP_UAT_V4`.
