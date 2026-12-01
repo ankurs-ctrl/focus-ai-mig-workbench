@@ -1,32 +1,227 @@
-The [cumulative ZIP](/Users/ankurshome/Desktop/storage/Mr-Bucky/deliverables/workbench-client-r3-cumulative-fixes-20261201.zip) contains three patches covering 56 changed files.
+Understood—**I’ve stopped implementation and deployment.** No changes from this cumulative ZIP have been applied to either branch.
 
-### Patch 0001 · SQL upload and Auto-map
+## 1. The issue
 
-| Issue | Fix |
-|---|---|
-| Uploaded mappings disappeared after target selection, as in mapping `6102` | Unambiguous aliases such as `"BillingStreet"` bind to the physical `BILLINGSTREET` column. Expressions without a safe match stay editable under **Unassigned SQL expressions** and survive save and reopen. |
-| Older drafts had already lost imported expressions | **Recover SQL expressions** previews missing expressions from the matching saved upload and restores them for review after confirmation. Existing mappings are preserved. |
-| Auto-map failed on uploaded scripts with `SET` or `USE` | Auto-map prepares the final query with its variable bindings, retains the original script and required CTE dependencies, and gives a more specific error if preparation fails. |
-| Uploaded rows were automatically checked, narrowing Auto-map unexpectedly | Imports start with no rows checked. Auto-map runs for checked targets when there’s a selection and all targets when there isn’t. |
+The new computed-alias handling can **change which rows a query selects**, rather than merely preserve an alias when generating source-only SQL.
 
-### Patch 0002 · Deep Agent planning and steering
+The affected function is:
 
-| Issue | Fix |
-|---|---|
-| Deep Agent asked for sources too early or ended without an actionable plan | It uses saved research to check source contracts and relationships before asking. When a real choice remains, it presents checked options and **Other**. If it can’t produce an implementable plan, it saves a **Blocked plan** with the remaining steps. |
-| Sources already joined inside a CTE could be flagged as disconnected | Plan verification follows CTE dependencies and checks proposed joins against current contracts, cardinality, and coverage. |
-| Queue and Steer cluttered the composer | Sending during a run queues the message above the composer. Hover or keyboard focus reveals **Steer** and **Remove**. |
+`services/sttm-builder/app/core/sql_parser.py:1276` — `_source_clause`
 
-### Patch 0003 · Sidebar, CTE Library, and Household upload
+These line numbers refer to the cumulative candidate, not the currently deployed version.
 
-| Issue | Fix |
-|---|---|
-| Transformation suggestions showed hashed aliases in chat | Chat and the review card use the same readable aliases as SQL preview. Internal bindings stay intact. |
-| **Apply Changes** appeared unresponsive or failed while fetching project Values | Apply uses the existing spinner, blocks duplicate clicks, shows errors inline, and retains the proposal for retry. Rules that don’t use project Values skip that request. |
-| Reopening a mapping showed only its selected CTEs | The library retains the accessible catalog and respects the project filter. The mapping’s selected CTEs stay intact. |
-| Deep Agent tried to create a migration plan for a read-only SQL request or left only an error banner | A first-turn request with supplied SQL can use bounded read-only preview. Failed runs retain a final explanation with the available SQL diagnostic and next step. |
-| Deep Agent suggestions in the sidebar lacked the existing editing and approval flow | Proposed SQL opens in the existing editor. Proposed transformations use the same review card as Quick Assistant. |
-| Source-only preview lost computed aliases such as `"Household__c"` from filters | Source preparation preserves the expression behind the alias so the filter can still resolve after the target projection is removed. The original upload stays intact. |
-| Transform Household parsed but **Continue to Target Selection** was blocked while catalog checks were pending | Fully qualified source identities can proceed while background checks run. Genuinely unresolved identities still block continuation, and normal SQL validation and access checks still apply. |
+The intended behavior is valid: when removing target projections, preserve expressions referenced by filters—for example `"Household__c"`.
 
-The patches preserved R3’s chat timestamps, conversation snapshot guards, tour wiring, and SQL editor files in the tested merge. TypeScript, 158 frontend checks, and 681 backend tests passed. The exact client SPCS deployment and Transform Household file remain unverified.
+The defect is that the implementation can mistake an **input column** for an **output alias** and substitute the wrong expression.
+
+## 2. Exact reproduction
+
+Assume physical table `D.S.T` contains a column named `STATUS`.
+
+Uploaded SQL:
+
+```sql
+SELECT
+    'replacement' AS STATUS
+FROM D.S.T AS t
+WHERE STATUS = 'active';
+```
+
+Here, the input column and the output alias share the name `STATUS`. The filter must retain its input-column binding.
+
+A semantics-preserving source-only query would be:
+
+```sql
+SELECT *
+FROM D.S.T AS t
+WHERE t.STATUS = 'active';
+```
+
+The candidate actually produces:
+
+```sql
+SELECT *
+FROM D.S.T AS t
+WHERE ('replacement') = 'active';
+```
+
+The generated predicate is always false, so it returns no rows—even when the original input contains active records.
+
+**This is not just a compilation problem. Both forms can compile while selecting different rows.**
+
+### Verification performed
+
+I reproduced the output using the candidate’s actual parsing functions, extracted into an isolated offline probe with `sqlglot 30.12.0`.
+
+A separate sqlglot qualification check, supplied with an explicit physical `STATUS` column, resolved the original predicate to `T.STATUS`.
+
+I did **not** execute this example against Snowflake or run the full application suites.
+
+## 3. Root cause in the code
+
+The candidate builds its known input-column set like this:
+
+```python
+projected_inputs = {
+    name
+    for _, relation in (scope.selected_sources.values() if scope else [])
+    if isinstance(relation, Scope)
+    for name in relation.expression.named_selects
+}
+```
+
+Reference:
+
+`services/sttm-builder/app/core/sql_parser.py:1288–1294`
+
+This collects names from derived scopes such as CTEs and subqueries, but does not establish the full output contract of:
+
+- Physical tables.
+- `SELECT *` CTEs.
+- Subqueries with unexpanded wildcards.
+- Other sources whose available columns have not been resolved.
+
+Later, the rewrite does:
+
+```python
+if key in projected_inputs:
+    return node
+
+candidates = aliases.get(key, [])
+if len(candidates) != 1:
+    return node
+
+return exp.Paren(this=expression.copy())
+```
+
+Reference:
+
+`services/sttm-builder/app/core/sql_parser.py:1305–1315`
+
+**The incorrect assumption is: “not in the known input names” means “not an input column.”**
+
+For physical tables and incomplete wildcard projections, it actually means **unknown**. The function nevertheless substitutes the SELECT-alias expression.
+
+## 4. A wildcard CTE has the same problem
+
+Wrapping a physical table in a CTE does not resolve the issue:
+
+```sql
+WITH src AS (
+    SELECT *
+    FROM D.S.T
+)
+SELECT
+    'replacement' AS STATUS
+FROM src
+WHERE STATUS = 'active';
+```
+
+The offline probe also rewrote this predicate to:
+
+```sql
+WHERE ('replacement') = 'active'
+```
+
+By contrast, a CTE explicitly projecting `STATUS` caused the current guard to preserve the reference.
+
+Therefore, **checking whether a source is a CTE is insufficient**. Its output-column contract must be complete.
+
+## 5. WHERE, GROUP BY, and ORDER BY need distinct handling
+
+The same helper is used for different clauses:
+
+- `sql_parser.py:1345` — WHERE
+- `sql_parser.py:1347` — GROUP BY
+- `sql_parser.py:1353` — ORDER BY
+- `sql_parser.py:1367` — source-only WHERE construction
+
+These clauses cannot all use one unconditional alias-substitution rule.
+
+### WHERE
+
+Do not replace an input-column reference with an output-alias expression. If physical-column information is unavailable, the binding is unresolved—not proven to be an alias.
+
+### GROUP BY
+
+The offline probe similarly changed a physical-column grouping into grouping by a constant. Preserve input-column precedence where applicable.
+
+### ORDER BY
+
+Output-alias resolution differs from input-column resolution. For example:
+
+```sql
+SELECT -t.ID AS STATUS
+FROM D.S.T AS t
+ORDER BY STATUS;
+```
+
+Expanding the ordering reference to `-t.ID` is appropriate for this output alias. Applying the WHERE/GROUP BY collision rule indiscriminately could instead break ordering.
+
+The source-only builder currently removes GROUP BY and ORDER BY, but the parser also exposes those clauses separately for workspace use. Their correctness still matters.
+
+## 6. What the correction should do
+
+### A. Distinguish three states
+
+For each reference, determine whether it is:
+
+1. A proven input-column reference.
+2. A proven output-alias reference.
+3. Unresolved because input contracts are incomplete or ambiguous.
+
+Do not treat state 3 as state 2.
+
+### B. Use complete, scope-aware binding information
+
+Safe substitution needs to account for:
+
+- Physical source columns, when available.
+- CTE and subquery output columns.
+- Expanded versus unexpanded `*`.
+- Joins and name collisions.
+- Quoted identifier case.
+- Nested query boundaries.
+- Clause-specific name resolution.
+
+Only substitute when the binding is established.
+
+### C. Preserve the requested Household behavior
+
+The candidate’s Household fixture successfully preserves the expression behind `"Household__c"` and leaves a nested query’s own reference untouched.
+
+**Do not simply remove `_source_clause` or disable all alias rewriting.** That would lose the requested fix.
+
+A conservative correction can retain cases where complete explicit CTE outputs prove the reference is an alias, while treating physical or wildcard uncertainty separately. Supporting computed aliases over unknown physical inputs requires schema-aware resolution or a projection-preserving approach.
+
+### D. Handle uncertainty visibly
+
+If safe resolution is impossible, preserve the authored SQL and expose a diagnostic or use a semantics-preserving fallback. Do not silently produce SQL with a different predicate.
+
+Simply skipping substitution is not always sufficient either: after removing the projection, a genuine computed alias may become undefined.
+
+## 7. Focused regression cases to add
+
+At minimum:
+
+- **Physical column/alias collision:** the `STATUS` example must preserve the physical filter.
+- **Qualified input reference:** `WHERE t.STATUS = 'active'` remains unchanged.
+- **Wildcard CTE collision:** `SELECT *` must not be treated as a complete known column list.
+- **Explicit CTE collision:** preserve its input-column binding.
+- **Computed Household alias:** preserve the expression when removing the target projection.
+- **Nested queries:** do not rewrite references belonging to another query scope.
+- **GROUP BY collision:** do not replace input grouping with an alias constant.
+- **ORDER BY alias:** preserve the intended output-expression ordering.
+- **Quoted identifiers and duplicate aliases:** preserve case semantics and avoid guessing ambiguous bindings.
+- **Missing schema information:** return safe behavior and a useful diagnostic, not a speculative rewrite.
+
+Tests should check **binding and generated predicates**, not just whether the SQL parses.
+
+## 8. What remains unchanged in the release assessment
+
+- **Patches 0001 and 0002:** already deployed; no reapplication needed.
+- **Patches 0003 and 0004:** 25 remaining modified files.
+- **Publish-summary validation fix:** no blocker found in the static review; it retains validation-receipt matching, edit invalidation, and server validation.
+- **This blocker:** specifically the new computed-alias rewrite in patch 0003.
+
+Please retain all the other requested fixes in the corrected package. There is no need to revert the previously deployed work or change environment configuration.
