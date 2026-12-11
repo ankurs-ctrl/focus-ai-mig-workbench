@@ -1,47 +1,141 @@
-Hi Ankur, observed a couple of things while testing a app through SQL upload, please have a look according to your time
- 
-Observation 1:
- 
-I tried creating a mapping from a transform script using SQL upload. The SQL parses, but I cannot move to target selection. It shows this warning
- 
-"Repeated derived sources require separate relation-instance controls. SQL is unchanged; no partial graph was applied."
- 
-I guess this happens when the outer query uses the same CTE more than once. Even in that case, we should still be able to continue.
- 
-If I use Submit for Offline Learning instead, that also fails with below error
- 
-"FIR processing failed for this upload. Failed steps: agent semantic enrichment. Job reference: firjob_4a65aaed88ddda4440ed495759f9f486."
- 
- 
-Observation 2:
- 
-This is only on the Transform Household mapping. Everything else works, including validate and preview, but Publish mapping fails with this error:
- 
-"Publication preview SQL does not match the published SQL."
- 
-I compared the preview SQL with the published SQL, and they look the same. If you have any idea what else could cause this, please let me know.
- 
-Observation 3:
- 
-one more observation from SQL upload. It shows up on most scripts, and it is not a blocker
- 
-The WHERE clause often uses a SELECT alias instead of the source column. Snowflake can run this type of query without edit.  but through the app upload it does not, and it shows a warning like this:
- 
-"Review WHERE: "Contact__c", "Household__c" in View SQL before continuing. Qualify input columns or use the original expression for a computed alias. The uploaded SQL is preserved."
- 
-If we replace the alias in the SQL with the real column or expression, the upload passes. 
- 
-From the SME side, it would be better if the backend resolved this the same way Snowflake does. If not, we can keep updating the SQL manually.
- 
-Example:
- 
-SELECT
-  COALESCE(mhm.targetcrmaccountid, mam.AccountID) AS "Household__c",
-  mcm.targetcrmcontactid AS "Contact__c"
-FROM SOURCE
-LEFT JOIN ContactMaster mcm ON SOURCE.Contact = mcm.LEGACYCRMID
-LEFT JOIN HHmaster mhm ON SOURCE.HOUSEHOLD = mhm.LEGACYCRMID
-LEFT JOIN ACRMaster mam ON mcm.TARGETCRMCONTACTID = mam.ContactID
-WHERE "Household__c" IS NOT NULL  -- in the app, replace with COALESCE(mhm.targetcrmaccountid, mam.AccountID)
-   OR "Contact__c" IS NOT NULL    -- in the app, replace with mcm.targetcrmcontactid
- 
+I’ll investigate all three issues in UAT without changing code or publishing anything. I’ll first verify the account, locate the Transform scripts and their UAT source equivalents, then trace the upload warnings, FIR failure, and Household publication mismatch. I’ll preserve the original scripts and use copies if path adjustments are needed.I’ve confirmed UAT is running revision `95cffc9…`. Two concrete causes are already visible:
+
+- The FIR job failed during Snowflake package validation, before model execution.
+- The latest Household SQL matches its preview, but the publication comparator can falsely reject it after a SQLGlot round-trip.
+
+I couldn’t find a Transform-named workspace among those visible to the current UAT role. I’m using the existing Transform uploads and snapshots to investigate the actual scripts without resubmitting learning jobs or publishing mappings.I investigated the existing UAT uploads. **These are separate issues—not one SQL parsing failure.** No code changes, publication attempts, or FIR retries were made.
+
+UAT is running commit `95cffc9…`, image `46951789372`.
+
+## 1. Repeated CTEs: confirmed builder limitation
+
+Your suspicion is correct. The parser recognizes the SQL, but the frontend refuses to convert repeated references to the same CTE into its editable source graph.
+
+Examples found in the stored Transform scripts:
+- **Notes/Alerts:** `USERMASTER` used as `mu` and `createUser`.
+- **Agreements:** `HHMASter` used as `pasHH` and `crmHH`.
+- **Tasks:** repeated `HHMASter` and `USERMASTER` references.
+
+The guard detects a repeated **CTE scope ID**, even when aliases and relation-instance IDs are distinct:
+
+```ts
+item.source_scope_id &&
+identities.indexOf(identities[index]) !== index
+```
+
+It throws before applying the workspace. Consequently, SQL may parse successfully while the source graph remains unsynchronized, preventing continuation.
+
+**Required correction:** represent each CTE reference as a separate relation instance, preserving its alias, joins, and filters. Alternatively, provide a SQL-preserving continuation mode. Simply removing the guard risks merging distinct references and changing query meaning.
+
+### Offline Learning fails for a different reason
+
+For job `firjob_4a65aaed88ddda4440ed495759f9f486`, the failed stage was `agent_semantic_enrichment`. The underlying error was:
+
+```text
+SQL compilation error:
+Object 'Snowflake database is not installed for this account.
+Anaconda shared repository validation requires SFDB.'
+does not exist or not authorized.
+```
+
+Query ID:
+`01c8eead-000a-22ea-0001-ea5e34fd4c8a`
+
+It failed after **101 ms of compilation, with no execution**. Five pattern-enrichment items completed before the job failed.
+
+This points to **Snowflake package/repository dependency validation**, not repeated CTEs or an LLM timeout. The evidence does not yet distinguish an unavailable Snowflake database from an authorization/visibility problem.
+
+## 2. Household publication mismatch: strong evidence of a false comparison failure
+
+Identified:
+- Project **201 — Transform 2026**
+- Mapping **7105 — 01-Transform-HHs**
+- Status **DRAFT**, version **0**
+
+For its latest saved snapshot:
+- Authored and compiled INSERT SQL match.
+- Both preview SQL fields match.
+- **The SELECT body extracted from the INSERT matches the preview exactly, apart from the terminating semicolon.**
+- Saved validation receipts report valid.
+
+I reproduced a likely explanation offline using the available publication comparator and its SQLGlot `30.12.0` version:
+
+```sql
+TRY_TO_DATE('1900-01-01')
+```
+
+is rendered as:
+
+```sql
+TRY_CAST('1900-01-01' AS DATE)
+```
+
+Reparsing introduces an internal AST property, `safe=True`. The comparison then produces:
+
+```text
+AST equality:          False
+Rendered SQL equality: True
+```
+
+The Household SQL contains `TRY_TO_DATE` in `MASTER_PAYOUT_DATE__C`.
+
+**Likely correction:** normalize both sides consistently before comparing, while retaining checks for genuine SQL differences.
+
+**Qualification:** this mechanism is reproduced against the available local comparator. The exact failed publication request was not captured, and exact deployed-backend source parity remains unverified. I therefore consider this a strong diagnosis, not a completed end-to-end reproduction.
+
+## 3. WHERE aliases: valid Snowflake behavior, conservative application conversion
+
+Snowflake supports SELECT aliases in WHERE in applicable cases; the warning does **not** by itself mean the SQL is invalid. [SELECT documentation](https://docs.snowflake.com/en/sql-reference/sql/select)
+
+I found the reported diagnostics in earlier Notes, Agreements, and Alerts uploads. Their later versions use explicit source expressions and no longer have those diagnostics.
+
+The application’s conversion logic is conservative when it cannot establish the complete input-column set—for example, mapper CTEs containing `SELECT *`. It preserves the SQL rather than risk replacing a reference that actually binds to an input column.
+
+For your example, expansion to:
+
+```sql
+WHERE COALESCE(mhm.targetcrmaccountid, mam.AccountID) IS NOT NULL
+   OR mcm.targetcrmcontactid IS NOT NULL
+```
+
+is appropriate **once the bindings are verified**.
+
+**Required correction:** resolve aliases using complete source/CTE contracts and Snowflake-compatible identifier rules. Blind text replacement would reintroduce the semantic corruption we previously caught.
+
+## 4. Additional issue: Tasks still contains DEV paths
+
+The stored scripts mostly already reference:
+
+```text
+FFP_HDP_CRM_MIG_DB_UAT.SCH_SALESFORCE_TRANSFORM_05_14_2026
+FFP_HDP_CRM_MIG_DB_UAT.SCH_SALESFORCE_TRANSFORM_MASTER
+FFP_HDP_CRM_MIG_DB_UAT.SCH_OPS
+```
+
+However, Tasks contains six references under:
+
+```text
+FFP_HDP_CRM_MIG_DB_DEV.SCH_SALESFORCE_TRANSFORM_04_08_2026
+```
+
+Those references have persisted `lookup_failed` results. A zero-row access check against the DEV `TASK` path also failed.
+
+This requires an **explicit source-object mapping**, not just replacing `_DEV` with `_UAT`: the schema dates differ too.
+
+## What I accessed
+
+I could not find a Transform-named workspace among the workspaces visible to the current UAT role. Instead, I inspected **nine existing uploads across five Transform filenames**, plus their parser evidence, FIR records, and Household snapshots.
+
+Primary evidence came from:
+
+```text
+FFP_HDP_DLAB_MIG_WORKBENCH_DB_UAT.SCH_STTM_METADATA
+  .TBL_WORKBENCH_CLIENT_SQL_ASSETS
+  .TBL_FIR_ASSET_TABLE_REFERENCES
+  .TBL_FIR_LEARNING_JOBS
+  .TBL_FIR_LEARNING_WORK_ITEMS
+  .TBL_STTM
+  .TBL_WORKSPACE_SNAPSHOTS
+```
+
+**I have not downloaded the workspace or performed a new upload.** The existing records were sufficient to identify the issues without creating more failed jobs or modifying mappings.
