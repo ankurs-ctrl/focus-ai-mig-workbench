@@ -1,227 +1,47 @@
-Understood—**I’ve stopped implementation and deployment.** No changes from this cumulative ZIP have been applied to either branch.
-
-## 1. The issue
-
-The new computed-alias handling can **change which rows a query selects**, rather than merely preserve an alias when generating source-only SQL.
-
-The affected function is:
-
-`services/sttm-builder/app/core/sql_parser.py:1276` — `_source_clause`
-
-These line numbers refer to the cumulative candidate, not the currently deployed version.
-
-The intended behavior is valid: when removing target projections, preserve expressions referenced by filters—for example `"Household__c"`.
-
-The defect is that the implementation can mistake an **input column** for an **output alias** and substitute the wrong expression.
-
-## 2. Exact reproduction
-
-Assume physical table `D.S.T` contains a column named `STATUS`.
-
-Uploaded SQL:
-
-```sql
+Hi Ankur, observed a couple of things while testing a app through SQL upload, please have a look according to your time
+ 
+Observation 1:
+ 
+I tried creating a mapping from a transform script using SQL upload. The SQL parses, but I cannot move to target selection. It shows this warning
+ 
+"Repeated derived sources require separate relation-instance controls. SQL is unchanged; no partial graph was applied."
+ 
+I guess this happens when the outer query uses the same CTE more than once. Even in that case, we should still be able to continue.
+ 
+If I use Submit for Offline Learning instead, that also fails with below error
+ 
+"FIR processing failed for this upload. Failed steps: agent semantic enrichment. Job reference: firjob_4a65aaed88ddda4440ed495759f9f486."
+ 
+ 
+Observation 2:
+ 
+This is only on the Transform Household mapping. Everything else works, including validate and preview, but Publish mapping fails with this error:
+ 
+"Publication preview SQL does not match the published SQL."
+ 
+I compared the preview SQL with the published SQL, and they look the same. If you have any idea what else could cause this, please let me know.
+ 
+Observation 3:
+ 
+one more observation from SQL upload. It shows up on most scripts, and it is not a blocker
+ 
+The WHERE clause often uses a SELECT alias instead of the source column. Snowflake can run this type of query without edit.  but through the app upload it does not, and it shows a warning like this:
+ 
+"Review WHERE: "Contact__c", "Household__c" in View SQL before continuing. Qualify input columns or use the original expression for a computed alias. The uploaded SQL is preserved."
+ 
+If we replace the alias in the SQL with the real column or expression, the upload passes. 
+ 
+From the SME side, it would be better if the backend resolved this the same way Snowflake does. If not, we can keep updating the SQL manually.
+ 
+Example:
+ 
 SELECT
-    'replacement' AS STATUS
-FROM D.S.T AS t
-WHERE STATUS = 'active';
-```
-
-Here, the input column and the output alias share the name `STATUS`. The filter must retain its input-column binding.
-
-A semantics-preserving source-only query would be:
-
-```sql
-SELECT *
-FROM D.S.T AS t
-WHERE t.STATUS = 'active';
-```
-
-The candidate actually produces:
-
-```sql
-SELECT *
-FROM D.S.T AS t
-WHERE ('replacement') = 'active';
-```
-
-The generated predicate is always false, so it returns no rows—even when the original input contains active records.
-
-**This is not just a compilation problem. Both forms can compile while selecting different rows.**
-
-### Verification performed
-
-I reproduced the output using the candidate’s actual parsing functions, extracted into an isolated offline probe with `sqlglot 30.12.0`.
-
-A separate sqlglot qualification check, supplied with an explicit physical `STATUS` column, resolved the original predicate to `T.STATUS`.
-
-I did **not** execute this example against Snowflake or run the full application suites.
-
-## 3. Root cause in the code
-
-The candidate builds its known input-column set like this:
-
-```python
-projected_inputs = {
-    name
-    for _, relation in (scope.selected_sources.values() if scope else [])
-    if isinstance(relation, Scope)
-    for name in relation.expression.named_selects
-}
-```
-
-Reference:
-
-`services/sttm-builder/app/core/sql_parser.py:1288–1294`
-
-This collects names from derived scopes such as CTEs and subqueries, but does not establish the full output contract of:
-
-- Physical tables.
-- `SELECT *` CTEs.
-- Subqueries with unexpanded wildcards.
-- Other sources whose available columns have not been resolved.
-
-Later, the rewrite does:
-
-```python
-if key in projected_inputs:
-    return node
-
-candidates = aliases.get(key, [])
-if len(candidates) != 1:
-    return node
-
-return exp.Paren(this=expression.copy())
-```
-
-Reference:
-
-`services/sttm-builder/app/core/sql_parser.py:1305–1315`
-
-**The incorrect assumption is: “not in the known input names” means “not an input column.”**
-
-For physical tables and incomplete wildcard projections, it actually means **unknown**. The function nevertheless substitutes the SELECT-alias expression.
-
-## 4. A wildcard CTE has the same problem
-
-Wrapping a physical table in a CTE does not resolve the issue:
-
-```sql
-WITH src AS (
-    SELECT *
-    FROM D.S.T
-)
-SELECT
-    'replacement' AS STATUS
-FROM src
-WHERE STATUS = 'active';
-```
-
-The offline probe also rewrote this predicate to:
-
-```sql
-WHERE ('replacement') = 'active'
-```
-
-By contrast, a CTE explicitly projecting `STATUS` caused the current guard to preserve the reference.
-
-Therefore, **checking whether a source is a CTE is insufficient**. Its output-column contract must be complete.
-
-## 5. WHERE, GROUP BY, and ORDER BY need distinct handling
-
-The same helper is used for different clauses:
-
-- `sql_parser.py:1345` — WHERE
-- `sql_parser.py:1347` — GROUP BY
-- `sql_parser.py:1353` — ORDER BY
-- `sql_parser.py:1367` — source-only WHERE construction
-
-These clauses cannot all use one unconditional alias-substitution rule.
-
-### WHERE
-
-Do not replace an input-column reference with an output-alias expression. If physical-column information is unavailable, the binding is unresolved—not proven to be an alias.
-
-### GROUP BY
-
-The offline probe similarly changed a physical-column grouping into grouping by a constant. Preserve input-column precedence where applicable.
-
-### ORDER BY
-
-Output-alias resolution differs from input-column resolution. For example:
-
-```sql
-SELECT -t.ID AS STATUS
-FROM D.S.T AS t
-ORDER BY STATUS;
-```
-
-Expanding the ordering reference to `-t.ID` is appropriate for this output alias. Applying the WHERE/GROUP BY collision rule indiscriminately could instead break ordering.
-
-The source-only builder currently removes GROUP BY and ORDER BY, but the parser also exposes those clauses separately for workspace use. Their correctness still matters.
-
-## 6. What the correction should do
-
-### A. Distinguish three states
-
-For each reference, determine whether it is:
-
-1. A proven input-column reference.
-2. A proven output-alias reference.
-3. Unresolved because input contracts are incomplete or ambiguous.
-
-Do not treat state 3 as state 2.
-
-### B. Use complete, scope-aware binding information
-
-Safe substitution needs to account for:
-
-- Physical source columns, when available.
-- CTE and subquery output columns.
-- Expanded versus unexpanded `*`.
-- Joins and name collisions.
-- Quoted identifier case.
-- Nested query boundaries.
-- Clause-specific name resolution.
-
-Only substitute when the binding is established.
-
-### C. Preserve the requested Household behavior
-
-The candidate’s Household fixture successfully preserves the expression behind `"Household__c"` and leaves a nested query’s own reference untouched.
-
-**Do not simply remove `_source_clause` or disable all alias rewriting.** That would lose the requested fix.
-
-A conservative correction can retain cases where complete explicit CTE outputs prove the reference is an alias, while treating physical or wildcard uncertainty separately. Supporting computed aliases over unknown physical inputs requires schema-aware resolution or a projection-preserving approach.
-
-### D. Handle uncertainty visibly
-
-If safe resolution is impossible, preserve the authored SQL and expose a diagnostic or use a semantics-preserving fallback. Do not silently produce SQL with a different predicate.
-
-Simply skipping substitution is not always sufficient either: after removing the projection, a genuine computed alias may become undefined.
-
-## 7. Focused regression cases to add
-
-At minimum:
-
-- **Physical column/alias collision:** the `STATUS` example must preserve the physical filter.
-- **Qualified input reference:** `WHERE t.STATUS = 'active'` remains unchanged.
-- **Wildcard CTE collision:** `SELECT *` must not be treated as a complete known column list.
-- **Explicit CTE collision:** preserve its input-column binding.
-- **Computed Household alias:** preserve the expression when removing the target projection.
-- **Nested queries:** do not rewrite references belonging to another query scope.
-- **GROUP BY collision:** do not replace input grouping with an alias constant.
-- **ORDER BY alias:** preserve the intended output-expression ordering.
-- **Quoted identifiers and duplicate aliases:** preserve case semantics and avoid guessing ambiguous bindings.
-- **Missing schema information:** return safe behavior and a useful diagnostic, not a speculative rewrite.
-
-Tests should check **binding and generated predicates**, not just whether the SQL parses.
-
-## 8. What remains unchanged in the release assessment
-
-- **Patches 0001 and 0002:** already deployed; no reapplication needed.
-- **Patches 0003 and 0004:** 25 remaining modified files.
-- **Publish-summary validation fix:** no blocker found in the static review; it retains validation-receipt matching, edit invalidation, and server validation.
-- **This blocker:** specifically the new computed-alias rewrite in patch 0003.
-
-Please retain all the other requested fixes in the corrected package. There is no need to revert the previously deployed work or change environment configuration.
+  COALESCE(mhm.targetcrmaccountid, mam.AccountID) AS "Household__c",
+  mcm.targetcrmcontactid AS "Contact__c"
+FROM SOURCE
+LEFT JOIN ContactMaster mcm ON SOURCE.Contact = mcm.LEGACYCRMID
+LEFT JOIN HHmaster mhm ON SOURCE.HOUSEHOLD = mhm.LEGACYCRMID
+LEFT JOIN ACRMaster mam ON mcm.TARGETCRMCONTACTID = mam.ContactID
+WHERE "Household__c" IS NOT NULL  -- in the app, replace with COALESCE(mhm.targetcrmaccountid, mam.AccountID)
+   OR "Contact__c" IS NOT NULL    -- in the app, replace with mcm.targetcrmcontactid
+ 
