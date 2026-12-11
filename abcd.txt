@@ -1,227 +1,974 @@
-Understood—**I’ve stopped implementation and deployment.** No changes from this cumulative ZIP have been applied to either branch.
+# Deep Agent changes and outstanding issues — December 10, 2026
 
-## 1. The issue
+## Purpose
 
-The new computed-alias handling can **change which rows a query selects**, rather than merely preserve an alias when generating source-only SQL.
+Review the Deep Agent work performed on December 10. Distinguish:
+1. Changes committed and deployed to DEV.
+2. Later changes that exist only locally.
+3. Runtime/configuration and metadata repairs outside Git.
+4. Actual test results versus unresolved problems.
 
-The affected function is:
+Do not assume that a passing plan, SQL compilation, preview, or high confidence proves business-rule accuracy.
 
-`services/sttm-builder/app/core/sql_parser.py:1276` — `_source_clause`
+Do not commit, push, deploy, publish mappings, modify existing reference projects, or execute target-table DML without separate authorization. The latest instruction is LOCAL ONLY / NO PUSH.
 
-These line numbers refer to the cumulative candidate, not the currently deployed version.
+---
 
-The intended behavior is valid: when removing target projections, preserve expressions referenced by filters—for example `"Household__c"`.
+## 1. Repository and verified publication status
 
-The defect is that the implementation can mistake an **input column** for an **output alias** and substitute the wrong expression.
+Working checkout:
 
-## 2. Exact reproduction
+C:\Users\ankur.sinha\Desktop\bbi-workbench-dev\ffp_ai_mig_workbench_deep_local_20261210
 
-Assume physical table `D.S.T` contains a column named `STATUS`.
+This is an isolated detached worktree, not the user's main checkout.
 
-Uploaded SQL:
+### Changes pushed to GitHub develop
 
-```sql
-SELECT
-    'replacement' AS STATUS
-FROM D.S.T AS t
-WHERE STATUS = 'active';
-```
+#### Commit A
 
-Here, the input column and the output alias share the name `STATUS`. The filter must retain its input-column binding.
+SHA:
+e19b98e6af3b2aa7fac028aa48a50ef2a4418f18
 
-A semantics-preserving source-only query would be:
+Title:
+Fix Deep plan retention, source scope, and bounded structured completion
 
-```sql
-SELECT *
-FROM D.S.T AS t
-WHERE t.STATUS = 'active';
-```
+Parent:
+3ea7fda1cbdbeb9240489d17cb3509d6afa71fd0
 
-The candidate actually produces:
+Scope:
+25 files changed; 2,031 insertions, 146 deletions.
 
-```sql
-SELECT *
-FROM D.S.T AS t
-WHERE ('replacement') = 'active';
-```
+DEV deployment:
+https://github.com/FocusFP/ffp_ai_mig_workbench/actions/runs/48522321435
 
-The generated predicate is always false, so it returns no rows—even when the original input contains active records.
+Result:
+Successful push-triggered deployment for this exact commit.
+At the time of verification, all five DEV containers were READY on image
+48522321435-1 with zero restarts.
 
-**This is not just a compilation problem. Both forms can compile while selecting different rows.**
+#### Commit B
 
-### Verification performed
+SHA:
+9d42d33ab713c6d011c5a869b3e19167ecc727da
 
-I reproduced the output using the candidate’s actual parsing functions, extracted into an isolated offline probe with `sqlglot 30.12.0`.
+Title:
+Isolate authenticated local Deep jobs and recover local SSO safely
 
-A separate sqlglot qualification check, supplied with an explicit physical `STATUS` column, resolved the original predicate to `T.STATUS`.
+Parent:
+e19b98e6af3b2aa7fac028aa48a50ef2a4418f18
 
-I did **not** execute this example against Snowflake or run the full application suites.
+Scope:
+10 files changed; 588 insertions, 8 deletions.
 
-## 3. Root cause in the code
+DEV deployment:
+https://github.com/FocusFP/ffp_ai_mig_workbench/actions/runs/48532083232
 
-The candidate builds its known input-column set like this:
+Result:
+Successful push-triggered deployment for this exact commit.
+The DEV web service was independently checked running image 48532083232-1.
+
+### Publication boundaries
+
+- Both pushes were to GitHub develop.
+- No UAT or Azure-origin push was performed for these Deep changes.
+- The later local changes described below are NOT included in those commits.
+- Successful CI/deployment does not establish that the full mapping workflow works.
+- Today's remote develop tip was not audited; do not assume it still equals 9d42d33.
+
+### Current local state, freshly audited
+
+HEAD:
+9d42d33ab713c6d011c5a869b3e19167ecc727da
+
+Working tree:
+- 22 modified tracked files.
+- No staged changes.
+- 2,294 insertions and 118 deletions against HEAD.
+- One untracked runtime file:
+  services/.migration-agent-worker.lock
+
+Do not read, stage, or package the worker lock or credentials.
+
+The current diff whitespace check passed. Tests were not rerun for this handoff.
+
+---
+
+## 2. Changes already pushed: structured completion and diagnostics
+
+### Observed problem
+
+The earlier deployed Ft Pitt test failed in source-scout and intent-classifier
+SQL calls with:
+
+2139 — SQL compilation error: Unknown function AI_COMPLETE.
+
+Supervisor REST model calls succeeded.
+
+Additional diagnostic defects:
+- Source-scout failures reported zero latency.
+- Exceptions lost useful native diagnostics.
+- Several callers constructed their own structured-completion SQL.
+- Optional-model fallbacks could obscure cancellation/authentication/budget errors.
+
+### Changes
+
+Added a shared complete_structured boundary:
+- Uses the caller's supplied session.
+- Keeps model and prompt as bound parameters.
+- Explicitly types those bound expressions.
+- Serializes and escapes the host-authored response schema.
+- Validates the returned JSON against the supported schema subset.
+- Rejects duplicate JSON keys, invalid types, nonfinite values, and oversized output.
+- Preserves cancellation, budget, lease-loss, and authentication control signals.
+- Uses query-specific cancellation instead of cancelling all work on a session.
+- Logs elapsed time on success and failure.
+- Preserves safe diagnostic codes without logging prompts or credentials.
+
+Representative committed code:
 
 ```python
-projected_inputs = {
-    name
-    for _, relation in (scope.selected_sources.values() if scope else [])
-    if isinstance(relation, Scope)
-    for name in relation.expression.named_selects
-}
-```
+literal = encoded.replace("\\", "\\\\").replace("'", "''")
 
-Reference:
-
-`services/sttm-builder/app/core/sql_parser.py:1288–1294`
-
-This collects names from derived scopes such as CTEs and subqueries, but does not establish the full output contract of:
-
-- Physical tables.
-- `SELECT *` CTEs.
-- Subqueries with unexpanded wildcards.
-- Other sources whose available columns have not been resolved.
-
-Later, the rewrite does:
-
-```python
-if key in projected_inputs:
-    return node
-
-candidates = aliases.get(key, [])
-if len(candidates) != 1:
-    return node
-
-return exp.Paren(this=expression.copy())
-```
-
-Reference:
-
-`services/sttm-builder/app/core/sql_parser.py:1305–1315`
-
-**The incorrect assumption is: “not in the known input names” means “not an input column.”**
-
-For physical tables and incomplete wildcard projections, it actually means **unknown**. The function nevertheless substitutes the SELECT-alias expression.
-
-## 4. A wildcard CTE has the same problem
-
-Wrapping a physical table in a CTE does not resolve the issue:
-
-```sql
-WITH src AS (
-    SELECT *
-    FROM D.S.T
+query = session.sql(
+    "SELECT AI_COMPLETE(model => CAST(? AS VARCHAR), prompt => CAST(? AS VARCHAR), "
+    f"response_format => PARSE_JSON('{literal}')) AS RESPONSE",
+    params=[model, prompt],
 )
-SELECT
-    'replacement' AS STATUS
-FROM src
-WHERE STATUS = 'active';
+rows = _structured_rows(query, timeout, check_active)
 ```
 
-The offline probe also rewrote this predicate to:
+Reference at commit e19b98e6:
+services/sttm-builder/app/core/cortex_completion.py:151–163
 
-```sql
-WHERE ('replacement') = 'active'
+With activity checking, collection is asynchronous and cancellable:
+
+```python
+job = query.collect(block=False, statement_params=params)
+try:
+    while True:
+        check_active()
+        if time.monotonic() >= deadline:
+            raise TimeoutError("structured_completion_timeout")
+        if job.is_done():
+            return job.result()
+        time.sleep(0.1)
+except BaseException:
+    try:
+        job.cancel()
+    except Exception:
+        logger.warning("Structured completion query cancellation could not be confirmed")
+    raise
 ```
 
-By contrast, a CTE explicitly projecting `STATUS` caused the current guard to preserve the reference.
+Reference:
+services/sttm-builder/app/core/cortex_completion.py:94–114
 
-Therefore, **checking whether a source is a CTE is insufficient**. Its output-column contract must be complete.
+Migrated six call sites:
+- Source scout.
+- Attachment reader.
+- SQL-debugger completion.
+- Chat-title generation.
+- Intent classification.
+- Requested-project-name extraction.
 
-## 5. WHERE, GROUP BY, and ORDER BY need distinct handling
+### Important unresolved qualification
 
-The same helper is used for different clauses:
+The exact cause of error 2139 was NOT conclusively established.
 
-- `sql_parser.py:1345` — WHERE
-- `sql_parser.py:1347` — GROUP BY
-- `sql_parser.py:1353` — ORDER BY
-- `sql_parser.py:1367` — source-only WHERE construction
+Two small literal SQL probes succeeded. The connector's serializer already
+sent the original strings as TEXT. Therefore, "the function does not exist"
+or "untyped client binds caused it" was not proven.
 
-These clauses cannot all use one unconditional alias-substitution rule.
+The helper is hardened and its call shape changed. Do not label this a proven
+same-caller root-cause fix merely because later supervisor calls succeeded.
 
-### WHERE
+---
 
-Do not replace an input-column reference with an output-alias expression. If physical-column information is unavailable, the binding is unresolved—not proven to be an alias.
+## 3. Changes already pushed: multi-target planning and recovery
 
-### GROUP BY
+### Observed problem
 
-The offline probe similarly changed a physical-column grouping into grouping by a constant. Preserve input-column precedence where applicable.
+A request for ten mappings could finish with a blocked plan showing only the
+last target. Intermediate per-target preparation overwrote the single candidate;
+the aggregate state was not consistently persisted or retained during recovery.
 
-### ORDER BY
+### Changes
 
-Output-alias resolution differs from input-column resolution. For example:
+- Persist requested targets and per-target research.
+- Keep executable aggregate plans separate from intermediate candidates.
+- Retain all targets in all-blocked and mixed-ready outcomes.
+- Restore retained research across checkpoint recovery.
+- Preserve ready targets when repairing another target.
+- Revalidate retained contracts rather than silently trusting stale evidence.
+- Resolve short target aliases only when uniquely verified.
+- Render each target's readiness, findings, and blockers.
 
-```sql
-SELECT -t.ID AS STATUS
-FROM D.S.T AS t
-ORDER BY STATUS;
+Representative persisted state:
+
+```python
+"prepared_plan_candidate": (
+    getattr(self, "_multi_target_plan_candidate", None)
+    if getattr(self, "_multi_target_active", False)
+    else self._prepared_plan_candidate
+),
+"multi_target_active": getattr(self, "_multi_target_active", False),
+"multi_target_outcome": getattr(self, "_multi_target_outcome", {}),
+"prepared_plan_candidates": self._prepared_plan_candidates,
 ```
 
-Expanding the ordering reference to `-t.ID` is appropriate for this output alias. Applying the WHERE/GROUP BY collision rule indiscriminately could instead break ordering.
+Reference at commit e19b98e6:
+services/sttm-builder/app/agent_tools/capability_registry.py:597–604
 
-The source-only builder currently removes GROUP BY and ORDER BY, but the parser also exposes those clauses separately for workspace use. Their correctness still matters.
+The public multi-target accessor intentionally exposes only the aggregate.
+A separate internal validator was added so a repaired individual target can
+be validated before aggregate assembly.
 
-## 6. What the correction should do
+### Scope and recovery safeguards
 
-### A. Distinguish three states
+- Historical source designs remain reference evidence, not current bindings.
+- Current-source restrictions are checked on source designs and derived-source bases.
+- Recovery progress is target-specific.
+- Unrelated contract reads do not renew recovery indefinitely.
+- Retries remain bounded.
+- A blocked executable plan is not falsely marked approved.
 
-For each reference, determine whether it is:
+The original source-scope implementation was subsequently corrected further
+locally; see section 7.
 
-1. A proven input-column reference.
-2. A proven output-alias reference.
-3. Unresolved because input contracts are incomplete or ambiguous.
+---
 
-Do not treat state 3 as state 2.
+## 4. Changes already pushed: safe startup and queue-producing APIs
 
-### B. Use complete, scope-aware binding information
+### Observed problem
 
-Safe substitution needs to account for:
+Starting locally against DEV could:
+- Kill unrelated processes occupying expected ports.
+- Bind services broadly.
+- Start shared-queue processing unexpectedly.
+- Still enqueue work through answer/resume endpoints even when Deep was disabled.
 
-- Physical source columns, when available.
-- CTE and subquery output columns.
-- Expanded versus unexpanded `*`.
-- Joins and name collisions.
-- Quoted identifier case.
-- Nested query boundaries.
-- Clause-specific name resolution.
+### Changes
 
-Only substitute when the binding is established.
+Safe local startup:
+- Requires an existing external env file.
+- Binds frontend/backend to loopback.
+- Disables backend reload, optional CoCo service, and development snapshot caching.
+- Checks occupied ports without killing their owners.
+- Checks the effective DEV destination.
+- Enables shared-DEV Deep only with an explicit process-level acknowledgement.
 
-### C. Preserve the requested Household behavior
+The initial shared-DEV mode used real-user externalbrowser authentication,
+with metadata bypass disabled.
 
-The candidate’s Household fixture successfully preserves the expression behind `"Household__c"` and leaves a nested query’s own reference untouched.
+Central service/API checks now block queue-producing operations when Deep is
+disabled, including:
+- Create.
+- Answer.
+- Resume.
+- Pending-message queue/steer/deliver paths.
 
-**Do not simply remove `_source_clause` or disable all alias rewriting.** That would lose the requested fix.
+Read and cancel remain available.
 
-A conservative correction can retain cases where complete explicit CTE outputs prove the reference is an alias, while treating physical or wildcard uncertainty separately. Supporting computed aliases over unknown physical inputs requires schema-aware resolution or a projection-preserving approach.
+The local worker-name prefix was diagnostic only; it did not itself isolate
+the queue. That required the next commit.
 
-### D. Handle uncertainty visibly
+---
 
-If safe resolution is impossible, preserve the authored SQL and expose a diagnostic or use a semantics-preserving fallback. Do not silently produce SQL with a different predicate.
+## 5. Changes already pushed: local-worker routing and authentication recovery
 
-Simply skipping substitution is not always sufficient either: after removing the projection, a genuine computed alias may become undefined.
+### Observed problem
 
-## 7. Focused regression cases to add
+Local runs used direct Snowflake authentication. Deployed workers expected
+delegated OAuth credentials.
 
-At minimum:
+Because both consumed the same unfiltered queue, a locally created run could
+reach an incompatible deployed worker and display "Sign in again."
 
-- **Physical column/alias collision:** the `STATUS` example must preserve the physical filter.
-- **Qualified input reference:** `WHERE t.STATUS = 'active'` remains unchanged.
-- **Wildcard CTE collision:** `SELECT *` must not be treated as a complete known column list.
-- **Explicit CTE collision:** preserve its input-column binding.
-- **Computed Household alias:** preserve the expression when removing the target projection.
-- **Nested queries:** do not rewrite references belonging to another query scope.
-- **GROUP BY collision:** do not replace input grouping with an alias constant.
-- **ORDER BY alias:** preserve the intended output-expression ordering.
-- **Quoted identifiers and duplicate aliases:** preserve case semantics and avoid guessing ambiguous bindings.
-- **Missing schema information:** return safe behavior and a useful diagnostic, not a speculative rewrite.
+The old recovery path also demanded OAuth delegation for local direct-auth runs.
 
-Tests should check **binding and generated predicates**, not just whether the SQL parses.
+### Changes
 
-## 8. What remains unchanged in the release assessment
+Added server-owned actor provenance and local route identity.
 
-- **Patches 0001 and 0002:** already deployed; no reapplication needed.
-- **Patches 0003 and 0004:** 25 remaining modified files.
-- **Publish-summary validation fix:** no blocker found in the static review; it retains validation-receipt matching, edit invalidation, and server validation.
-- **This blocker:** specifically the new computed-alias rewrite in patch 0003.
+A local route checks all of:
 
-Please retain all the other requested fixes in the corrected package. There is no need to revert the previously deployed work or change environment configuration.
+```python
+def matches(self, actor: AgentActor) -> bool:
+    return (
+        actor.auth_source == "local_dev"
+        and actor.local_route_id == self.route_id
+        and actor.actor_type == "user"
+        and actor.delegation_ref is None
+        and actor.app_user_id == self.app_user_id
+        and actor.tenant_id == self.tenant_id
+        and actor.snowflake_username == self.snowflake_username
+        and actor.effective_role == self.effective_role
+    )
+```
+
+Reference at commit 9d42d33:
+services/sttm-builder/app/agent_runs/routing.py:17–27
+
+Local routing requires:
+- Non-bypass local authentication.
+- Configured route, application user, tenant, Snowflake user and role.
+- APP_ENV=local.
+- Compatible authentication configuration.
+- Fresh identity/persona checks.
+
+### Atomic queue partitioning
+
+Route predicates are applied both when choosing a candidate and when acquiring
+its lease:
+
+```python
+candidate_route, candidate_params = claim_route_sql("candidate", self._local_scope)
+target_route, target_params = claim_route_sql("target", self._local_scope)
+```
+
+Reference:
+services/sttm-builder/app/agent_runs/repository.py:797–798
+
+- Deployed workers exclude local-marked runs.
+- Local workers accept only their configured authenticated route.
+- In-memory repository behavior follows the same rules.
+- Client-supplied arbitrary markers do not grant local execution.
+
+### Legacy recovery
+
+An unmarked legacy run may be adopted only through the authenticated normal
+recovery path and an exact server-configured run-ID allowlist:
+
+```python
+if run.actor.local_route_id is None:
+    allowed = {
+        value.strip()
+        for value in str(
+            getattr(self.settings, "local_deep_run_ids", "") or ""
+        ).split(",")
+        if value.strip()
+    }
+    if run.run_id not in allowed or run.actor.auth_source not in (None, "local_dev"):
+        raise RunAuthorizationError(
+            "Unmarked runs require explicit server-configured local adoption"
+        )
+```
+
+Reference:
+services/sttm-builder/app/agent_runs/service.py:110–118
+
+Remote OAuth enforcement remains intact. No general authentication bypass was added.
+
+---
+
+## 6. Local-only fixes: trace startup, TLS, PAT and saved-design lookup
+
+### 6.1 Trace startup timeout
+
+Observed failure:
+
+Timed out while flushing durable trace events
+
+The failed run stopped before any model/tool execution or project creation.
+
+Confirmed code defect:
+- Trace-session creation/authentication was lazy.
+- Initial hydration/flush could consume the same 30-second deadline while
+  establishing the connection.
+- Runtime-construction failure could miss writer cleanup.
+
+Local correction:
+
+```python
+def _prepare_trace_connection(connection, settings) -> None:
+    timeout = (
+        240.0
+        if settings.local_dev_auth_enabled
+        and settings.local_dev_uses_externalbrowser
+        else settings.migration_agent_checkpoint_io_timeout_seconds
+    )
+    connection.ensure_ready(timeout=timeout)
+```
+
+Current reference:
+services/sttm-builder/app/agent_worker_main.py:152
+
+Other changes:
+- Prepare the trace connection before claiming a run.
+- Separate readiness from the unchanged 30-second flush deadline.
+- Register cleanup before runtime construction can fail.
+- Retire timed-out busy connections without closing active I/O concurrently.
+- Stop subsequent writes after failed durable receipts.
+- Preserve FIFO ordering and original exceptions.
+
+Limitation:
+A connector login already blocked in external code cannot be forcibly cancelled
+by this mechanism; cleanup completes after it unwinds.
+
+### 6.2 Local TLS trust
+
+Project-context reads failed repeatedly with SSLError.
+
+Verified:
+- The repository's corporate Zscaler CA matched Windows Trusted Root.
+- The isolated Python certifi bundle lacked that CA.
+
+A temporary combined CA bundle was used through process-level:
+- REQUESTS_CA_BUNDLE
+- SSL_CERT_FILE
+- CURL_CA_BUNDLE
+
+TLS verification was NOT disabled.
+The machine trust store was NOT modified.
+The temporary bundle is not a source-code change and must not be committed.
+
+Project-context reads subsequently succeeded. The precise peer certificate
+chain responsible for the original exception was not captured, so retain that
+diagnostic limitation.
+
+### 6.3 PAT configuration and launcher
+
+The user's saved PAT was initially shadowed by an empty duplicate
+SNOWFLAKE_PASSWORD assignment later in .env.local.
+
+Only the empty duplicate was removed; the populated value and all other
+remaining bytes/EOLs were preserved.
+
+A private bounded PAT login verified:
+- Account: GD01711.
+- Snowflake user: ANKURSINHA.
+- Role: FFP_HDP_DLAB_DB_DEPLOY_ROLE_DEV.
+
+No token was displayed.
+
+Added explicit local launcher opt-in:
+
+```bash
+SAFE_LOCAL_PAT_MODE=true
+```
+
+The default remains externalbrowser. PAT mode requires safe shared-DEV startup,
+the explicit acknowledgement, and nonempty required configuration. Metadata
+bypass remains false. There is no silent SSO fallback.
+
+Current reference:
+scripts/start_sttm_backend_local.sh:32
+
+PAT authentication removed repeated interactive sign-ins, but does not guarantee
+against token expiry, network, TLS, or privilege failures.
+
+### 6.4 Missing saved-target-design finder
+
+Observed error:
+
+Saved target designs are unavailable.
+
+The caller existed, but ProjectService.find_target_mapping_designs was missing.
+
+Restored:
+- Exact target matching.
+- Quote-aware identifiers.
+- Caller-session reads.
+- Existing visibility/status/review filters.
+- Bounded results: default four, maximum eight.
+- Seven required design fields, not full snapshots.
+
+Current reference:
+services/sttm-builder/app/core/project_service.py:5270
+
+The subsequent live test successfully returned four exact-target saved designs.
+
+---
+
+## 7. Local-only fixes: stale joins, source intent and partial mapping scope
+
+### 7.1 Stale blocked-plan narration after valid join repairs
+
+Observed:
+- All six repaired joins were present in the candidate.
+- A later genuine Firm Value error occurred.
+- Review/per-target/checkpoint state still carried the earlier missing-join findings.
+- The UI therefore displayed an obsolete ADDRESSES blocker.
+
+Local correction synchronizes candidate state and persists join receipts before
+calling the real validator:
+
+```python
+self._prepared_plan_candidate = candidate
+candidate_key = str(source.get("target_table") or "").strip('"').upper()
+if candidate_key in self._prepared_plan_candidates:
+    self._prepared_plan_candidates[candidate_key] = deepcopy(candidate)
+if repairing_pending:
+    self._pending_supervisor_plan = deepcopy(candidate)
+self._validated_supervisor_plan = None
+self._refresh_verified_join_review(candidate)
+self._persist_plan_state()
+return self._validate_prepared_candidate(candidate)
+```
+
+Current reference:
+services/sttm-builder/app/agent_tools/capability_registry.py:4196
+
+This fixes stale state. It does not invent Values or approve invalid joins.
+
+### 7.2 Explicit source/reference/column selection was being lost
+
+Observed:
+- A one-source Ft Pitt request prepared ten TMD source tables.
+- A three-field request could expand into all target fields.
+- Historical CTEs, joins, filters and unrelated Values could enter a field-only test.
+- After correction, the plan failed because prepared evidence belonged to the
+  previous source graph.
+
+Local changes:
+- Carry structured source, target, selected columns, reference mapping IDs,
+  and field-rule-only intent.
+- Prefer structured selection.
+- Use a bounded prose fallback for explicit requests.
+- Exclude recognized historical/reference blocks from current instructions.
+- Honor negation and current corrections.
+- Retain exact requested reference selection during preparation.
+- Preserve selected columns through partitioning and specialist requests.
+
+### 7.3 Every executable mapping specification is checked
+
+Review caught a bypass:
+A valid three-column top-level plan could contain a mapping_specs entry that
+mapped more fields or added a population filter.
+
+The same requested-selection checks now apply to each effective specification:
+
+```python
+for spec in mapping_specs:
+    prepared_spec = self._prepared_plan_candidates.get(
+        str(spec["target_table"]).strip('"').upper()
+    ) or {}
+    selection_issue = requested_mapping_issue(
+        spec["source_preparation"],
+        spec.get("auto_map") or auto_map_spec.model_dump(mode="json"),
+        selection or prepared_spec.get("mapping_selection") or {},
+        spec["target_table"],
+    )
+    if selection_issue:
+        ...
+```
+
+Current reference:
+services/sttm-builder/app/agent_tools/capability_registry.py:3429
+
+The scheduler and specialist request also retain the requested field subset.
+
+### 7.4 Table names were incorrectly treated as schema names
+
+Observed:
+"Keep the requested single source SI_COMPANIES" became a schema restriction.
+
+This rejected the correct table:
+FFP_HDP_DLAB_DB_DEV.SCH_CRM_FT_PITT_LATEST_SNAPSHOT.SI_COMPANIES
+
+Further review found:
+- Two-part table names could become database/schema constraints.
+- Bare plural sources had the same issue.
+- Overqualified identifiers could be truncated.
+- Mixed lists and quoted identifiers needed consistent handling.
+
+Local correction uses typed source intent:
+
+```python
+class SourceScope(NamedTuple):
+    """Current intent, with object kind independent of identifier arity."""
+
+    kind: Literal["table", "schema"]
+    parts: tuple[str, ...]
+
+    def matches(self, table: tuple[str, ...]) -> bool:
+        if len(table) != 3:
+            return False
+        if self.kind == "table":
+            return len(self.parts) == 3 and table == self.parts
+        return (
+            len(self.parts) == 2 and table[:2] == self.parts
+            or len(self.parts) == 1 and table[1:2] == self.parts
+        )
+```
+
+Current reference:
+services/sttm-builder/app/agent_tools/capability_registry.py:256
+
+Short table names require unique authorized catalog resolution.
+Prior user-selected FQNs may narrow the selection; historical examples do not
+become authorization or current bindings.
+Ambiguity does not remove the restriction.
+
+---
+
+## 8. Local-only UI changes
+
+Requested change:
+The right-hand results pane was too compact and combined unrelated content.
+
+Added tabs:
+- Mappings.
+- SQL.
+- Preview.
+- Review.
+- Plan.
+- Research.
+
+Representative code:
+
+```tsx
+const tabs = [
+  { value: 'results', label: 'Mappings' },
+  { value: 'sql', label: 'SQL' },
+  { value: 'preview', label: 'Preview' },
+  { value: 'review', label: 'Review' },
+  ...(plan || activeTab === 'plan'
+    ? [{ value: 'plan', label: 'Plan' }]
+    : []),
+  ...(hasResearch || activeTab === 'research'
+    ? [{ value: 'research', label: 'Research' }]
+    : []),
+];
+```
+
+Current reference:
+frontend/src/features/ai-agent/agent-artifact-pane.tsx:130
+
+Retained:
+- Shared mapping selector.
+- Existing SQL edit/reject actions behind explicit clicks.
+- Saved-mapping links.
+- Separate scrollable content.
+- Empty/error states.
+- Keyboard-accessible tab semantics.
+
+This was verified in the open browser:
+- All six tabs appeared.
+- Mapping overview showed the multi-target results.
+- Preview rendered its table separately.
+- Review rendered its findings.
+- SQL remained separate.
+
+No mapping edits, publication, or old-run execution were triggered by testing tabs.
+
+These UI changes were NOT committed or pushed.
+
+---
+
+## 9. One-off historical-chat ownership repair — metadata, not code
+
+The user requested access to a historical ten-target chat.
+
+Observed:
+- The chat existed and was ACTIVE.
+- The API returned 404 because its owner was legacy application ID 439278407.
+- The current authenticated application principal was ID 1.
+
+Verified identity:
+- Historical run username: ANKURSINHA.
+- Historical role: FFP_HDP_DLAB_DB_DEPLOY_ROLE_DEV.
+- Current verified Snowflake identity matched.
+- The old ID matched the resolver's CRC32 fallback.
+- Current user registry ID 1 mapped to the same Snowflake user.
+
+Applied an exact, guarded transaction to ONE conversation and ONE linked run:
+
+Conversation:
+conv_3625645d70e1525e5e936dea4d7ed38b
+
+Run:
+run_c07ddb61f73948fb97fd4f3e49ae8886
+
+Changed only:
+- Conversation ACTOR_USER_ID.
+- Run ACTOR_USER_ID.
+- RUN_PAYLOAD.actor.app_user_id.
+
+Preserved:
+- Statuses.
+- Timestamps.
+- Run revision and resume count.
+- Four history turns.
+- 631 events.
+- Archived project status.
+- All other conversations.
+
+The normal owner checks were not disabled.
+No migration resumed.
+The historical chat opened successfully afterward.
+
+This was not a general identity-migration implementation; other legacy chats
+can still require separately verified reconciliation.
+
+---
+
+## 10. Actual live test outcomes
+
+### A. Successful small saved draft
+
+Run:
+run_18091fb91c374356a8bec858add7ac51
+
+Project:
+3301 — Ft Pitt Single Draft Dec 10
+
+Mapping:
+11402 — BIZ_ACCOUNTS
+
+Link:
+http://127.0.0.1:3000/sttm/builder/11402/mapping
+
+Verified saved state:
+- DRAFT.
+- Version 0.
+- Unpublished.
+- Three mapped fields and eleven intentionally unmapped fields.
+- One source.
+- Zero joins, CTEs and filters.
+- Reopened successfully in the UI.
+- Runtime compile and bounded preview passed.
+- Auto-map reported six learned recipes.
+
+This proves that Deep can create and persist this restricted draft. It does
+not prove the full fourteen-column mapping or complete rule accuracy.
+
+### B. Transformation fidelity defect remains
+
+Comparison against published reference 11301 v1 found:
+
+- OGCOMPANYSTATE and OGCOMPANYCOUNTRY matched after excluding added casts.
+- Losslessness of the VARCHAR(100) casts was not established.
+- TYPE contained only 19 of 29 CASE branches.
+- TYPE used ELSE NULL instead of the reference's
+  ELSE 'Organization / Association'.
+
+The first 19 branches matched, but ten branches were missing.
+
+This was NOT fixed by the source-scope work.
+Do not report the draft as fully reference-equivalent.
+
+Also:
+- The run's compile/preview receipt passed.
+- The later saved snapshot showed compiled_mapping_ready=false after UI hydration.
+- Current readiness must be distinguished from the historical compile receipt.
+
+### C. Full mapping still blocked
+
+Full Business Accounts run:
+run_1679272bf8ea40f9b26d75e87eb4f2a0
+
+Guided continuation:
+run_54d8bdfbd0d644c0ad7c6987423b629c
+
+Requested:
+- New project Ft Pitt Full Business Accounts Dec 10.
+- All fourteen target fields.
+- Published reference 11301 in project 1.
+- Nine source tables.
+- Four CTEs.
+- Full joins, filters and TYPE CASE.
+
+Observed:
+- Nine source contracts verified.
+- Evidence prepared for 14/14 target fields.
+- Forty FIR cards retrieved.
+- Four CTEs recognized.
+- Firm Values inventory reported 3/3 values set in the inspected context.
+- No authentication or trace-startup timeout recurred.
+
+Remaining join blockers:
+- CONNECTIONS through the filtered conns CTE inside JimsContacts.
+- COUNTRY_CODES joined to JimsContacts.COMPANY_COUNTRY.
+- STATE_CODES joined to JimsContacts.COMPANY_STATE.
+
+The reference lookup joins use TRIM/UPPER with OR conditions over alias/code,
+not simple direct relationships from physical CONTACTS.
+
+Deep correctly described these relationships in prose but could not turn them
+into accepted current-run relationship evidence.
+
+The final guided attempt verified a different join:
+CONTACTS.PARENTCUSTOMERID = ACCOUNTS.ACCOUNTID
+
+That did not resolve the three actual blockers.
+
+Outcome:
+- NEEDS_REVIEW.
+- No full-test project or mapping created.
+- Existing draft 11402 unchanged by these full-test attempts.
+- No publication or target data loading.
+
+---
+
+## 11. Remaining issues — do not mark these complete
+
+### Priority 1: CTE-aware relationship validation
+
+Investigate the connection between:
+- Physical-table relationship evidence.
+- Filtered CTE input lineage.
+- Derived-output columns.
+- Final SELECT joins.
+- Current-run validation receipts.
+
+The implementation must recognize a correctly compiled/verified CTE graph
+without pretending a bare physical join is equivalent.
+
+Preserve:
+- LEFT versus INNER behavior.
+- CTE predicates.
+- DISTINCT/deduplication.
+- Population filters.
+- Lookup OR predicates.
+- Caller authorization.
+- Current contract checks.
+
+Do not fix this by disabling the join validator or marking every published
+precedent as automatically verified.
+
+### Priority 2: Exact transformation fidelity
+
+Investigate where the 29-branch TYPE expression becomes 19 branches:
+- Evidence summarization/truncation.
+- Specialist prompt construction.
+- Learned recipe retrieval.
+- Expression parsing or reconstruction.
+- Result persistence.
+
+Compare complete ASTs and defaults, not just successful SQL compilation.
+Do not silently replace generated output with hand-written SQL and call that
+an independent Deep success.
+
+### Priority 3: Plan repair and misleading blocked messages
+
+Observed symptoms:
+- Repeated validation without satisfying the actual missing prerequisite.
+- Repeated requests for source information already supplied.
+- Attempts to use stale prepared-plan references across runs.
+- Generic internal guidance displayed as a final user-facing blocker.
+- Source-definition explanation succeeds but executable plan construction fails.
+
+Some stale-state and scope defects were fixed. The full CTE recovery path
+still needs work.
+
+### Priority 4: Semantic and learning retrieval consistency
+
+Native semantic-view existence did not guarantee that the app's stored-registry
+reader could retrieve its context.
+
+Exact FIR retrieval sometimes returned zero cards until a more explicit
+reference/project context was supplied.
+
+Distinguish:
+- Native object existence.
+- App registry coverage.
+- Pattern eligibility.
+- Historical reference SQL.
+- Actual retrieved/applied evidence.
+
+Do not fabricate or reactivate learnings simply to make a test pass.
+
+### Priority 5: Firm Value decision contracts
+
+An earlier TMD attempt had unresolved binding decisions for:
+- BizAcctRecordType.
+- LegacyHHcPrefix.
+- BackupOwnerID.
+
+The proposed decisions lacked matching decision_key values.
+
+The user cancelled that specific implementation investigation, and it was not
+completed. Do not claim it was fixed.
+
+The later full Ft Pitt test reported 3/3 Values set; its terminal blocker was
+CTE relationships. Do not describe every blocked run as missing Values.
+
+---
+
+## 12. Test evidence and limits
+
+Historical focused checks reported:
+- Structured completion: 111 tests.
+- Multi-target/recovery work: several focused runs, including 217 and 345 tests.
+- Per-target join-settlement regression fix: 107 tests.
+- Routing/authentication: 77 tests and eight read-only SQL predicate cases.
+- Trace readiness/durability: 195 tests.
+- PAT launcher: 53 checks.
+- Restored saved-design finder: 37 tests.
+- Join-review persistence: 47 tests.
+- Subset validation corrections: 107 tests.
+- Final typed source-intent work: 374 tests.
+- Independent selected typed-scope regressions: 49 tests.
+- Sidebar work: 12 frontend checks plus TypeScript no-emit.
+
+These counts overlap and correspond to different intermediate states.
+DO NOT add them together into a unique total.
+
+Full application suites were not rerun, per the user's preference.
+
+For this handoff:
+- Git commits and local diff were inspected again.
+- Both historical deployment run results were checked.
+- Diff whitespace checks passed.
+- No tests or live Deep runs were executed again.
+
+---
+
+## 13. Exact current local-only file inventory
+
+All paths below are relative to the isolated checkout listed in section 1.
+
+Frontend:
+- frontend/src/features/ai-agent/agent-artifact-pane.tsx
+- frontend/src/features/ai-agent/deep-agent-panel.tsx
+- frontend/scripts/test-deep-agent-results.cjs
+
+Launchers:
+- start-ai-workbench-dev.sh
+- scripts/start_sttm_backend_local.sh
+- scripts/test-dev-launcher.ps1
+
+Backend:
+- services/sttm-builder/app/agent_runs/service_connections.py
+- services/sttm-builder/app/agent_runs/trace_writer.py
+- services/sttm-builder/app/agent_worker_main.py
+- services/sttm-builder/app/core/project_service.py
+- services/sttm-builder/app/agent_tools/capability_registry.py
+- services/sttm-builder/app/agent_tools/workbench.py
+- services/sttm-builder/app/agent_tools/workbench_knowledge.py
+- services/sttm-builder/app/agent_runtime/deepagents_runtime.py
+
+Backend tests:
+- services/sttm-builder/tests/unit/core/test_deep_service_connections.py
+- services/sttm-builder/tests/unit/core/test_run_knowledge.py
+- services/sttm-builder/tests/unit/core/test_deep_orientation_v20.py
+- services/sttm-builder/tests/unit/core/test_deep_scoped_actions_and_documents.py
+- services/sttm-builder/tests/unit/core/test_deep_checkpoint_head.py
+- services/sttm-builder/tests/unit/core/test_migration_agent_deep_runtime.py
+- services/sttm-builder/tests/unit/core/test_deep_source_readiness.py
+- services/sttm-builder/tests/unit/core/test_deep_target_retention.py
+
+Untracked runtime file to exclude:
+- services/.migration-agent-worker.lock
+
+Credentials and temporary CA bundles are outside this source inventory and
+must not be staged, copied into a handoff, or published.
+
+---
+
+## 14. Instructions for the next developer/assistant
+
+1. Start from the actual isolated checkout and inspect its current diff.
+2. Preserve all existing local changes and environment-specific files.
+3. Do not reapply the two already-pushed commits as fresh patches.
+4. Do not push the local-only changes without explicit authorization.
+5. Do not resume old runs merely because their chat is opened.
+6. Prioritize CTE-aware evidence/validation and transformation fidelity.
+7. Add focused positive and negative regressions using the observed cases.
+8. Keep drafts editable; business uncertainty is not a reason to discard useful work.
+9. Preserve technical checks for invalid bindings, malformed SQL and invalid contracts.
+10. Test in app Plan mode first, review the actual plan, then execute only a new draft.
+11. Verify project/mapping IDs, saved rows, source graph, complete rules, and reopened UI.
+12. Report unresolved fields honestly; never equate generated rows or compilation with
+    reference-equivalent business accuracy.
