@@ -1,249 +1,37 @@
-# SQL Upload and FIR Learning Issues — Develop-First Fixes
+Not yet—the earlier reviews were cancelled. I verified that the ZIP could be extracted safely, but not that its code is safe to push. I’ll now complete the comparison against current develop and run focused checks for the reported fixes and regressions. I won’t push anything during this review.The review found blocking regressions, so **this ZIP is not safe to overwrite onto develop or push as-is**. It removes helpers and store actions still used by the current CTE editor and mapping UI, and it calls a new FIR procedure whose implementation is missing from the ZIP.
 
-These issues were observed in UAT. The relevant code was compared with develop. Apply fixes in develop first, preserving its existing improvements, then carry the corrections to UAT.
+I’ll run targeted checks to confirm the blockers. Some intended fixes look useful, but they’re mixed with changes that would undo existing behavior.**Yes, I’ve now reviewed it and run focused checks. Do not push this ZIP as-is—it introduces confirmed regressions.**
 
-## 1. Repeated CTE references block continuation
+### Blocking problems
 
-**Exact error**
-```text
-Repeated derived sources require separate relation-instance controls.
-SQL is unchanged; no partial graph was applied.
-```
+1. **Breaks existing CTE functionality**
+   - Removes frontend helpers still imported by the CTE editor/pickers.
+   - Removes backend `unwrap_cte_envelope`, still required by derived-source validation.
+   - Reproduced missing-export TypeScript errors and Python `ImportError`.
 
-**Affected scripts:** Calls, Tasks, Meetings, Notes, Agreements and Alerts.
+2. **Removes relationship fields still used by the application**
+   - `left_relation_override` and `right_relation_override` disappear.
+   - Reproduced `AttributeError` and loss of those fields during serialization.
 
-**Cause:** One CTE is referenced multiple times using different aliases—for example, `UserMaster` as `mu` and `createUser`. The parser retains separate occurrences, but the builder cannot represent those derived-source instances independently.
+3. **FIR fix is incomplete**
+   - Calls a new `SP_FIR_RUN_AGENT_NATIVE` procedure.
+   - Its implementation/deployment SQL is missing from the ZIP.
+   - Scheduled queue and profiling changes expected by the included tests are also missing.
+   - Therefore, the ZIP does **not** establish that the SFDB failure is fixed.
 
-**Develop status:** The same blocker exists.
+4. **Can discard an approved SQL correction**
+   - INSERT reconstruction regresses to string manipulation.
+   - Reproduced a single-line INSERT retaining its original SELECT instead of the approved replacement.
 
-**Recommended fix:** Support separate relation instances referencing a shared CTE definition. Preserve individual aliases, predicates, join types and column bindings throughout builder application, persistence and SQL generation. Removing the guard alone would risk incorrect SQL.
+5. **Overwrites newer protections**
+   - Removes CTE rename propagation and library-retention behavior.
+   - Removes assistant-apply/manual-edit safeguards and validation invalidation.
+   - FIR readiness can count older recommendations as evidence of success for a newer run—identified by code review.
 
-**Relevant file**
-```text
-frontend/src/features/sttm/mapping/sql-upload-workspace.ts
-```
+### Verification
 
-## 2. Computed aliases in WHERE are unresolved—and develop blocks earlier
+The two focused FIR test files produced **27 passes and 3 failures**. Additional isolated checks reproduced the import, relationship-field, INSERT-rebuild and frontend-export problems. No full application suite was run.
 
-**Observed diagnostics involve**
-```text
-Contact__c
-Household__c
-FinServ__Account__c
-WhatId
-WhoId
-RecordTypeID
-xxIsPersonAccount
-```
+**Some intended fixes look useful**, including repeated-CTE representation, lineage improvements and date-conversion comparison. But they need selective integration without the rollback changes, plus the missing FIR infrastructure files.
 
-**Develop error wording**
-```text
-The uploaded SQL is preserved. Before applying it to the builder,
-qualify input columns with their table alias, or replace a computed
-alias in the clause with its expression. Review ...
-```
-
-**Cause:** The parser cannot always distinguish a computed output alias from an input column, especially through wildcard CTEs and derived queries.
-
-**Develop status:** The backend parser is shared, but develop adds an earlier rejection when `source_clause_diagnostics` is populated. Consequently, some scripts that produced drafts in UAT stop earlier in develop.
-
-**Recommended fix:** Improve scope-aware binding and derived-output resolution rather than removing the earlier guard. Automatically expand an alias only when its meaning is unambiguous. Preserve original SQL and provide precise diagnostics otherwise.
-
-**Relevant files**
-```text
-services/sttm-builder/app/core/sql_parser.py
-frontend/src/features/sttm/mapping/sql-upload-workspace.ts
-```
-
-## 3. Household publication falsely reports a SQL mismatch
-
-**Exact error**
-```text
-Publication preview SQL does not match the published SQL.
-```
-
-**Observed:** Latest saved INSERT SQL and preview SELECT matched, but publication rejected them.
-
-**Reproduced cause:** With SQLGlot 30.12.0:
-
-```sql
-TRY_TO_DATE('1900-01-01')
-```
-
-serializes as:
-
-```sql
-TRY_CAST('1900-01-01' AS DATE)
-```
-
-Reparsing introduces an internal `safe=True` attribute, causing structural AST equality to fail.
-
-**Develop status:** The same publication comparator exists.
-
-**Recommended fix:** Normalize equivalent date-conversion representations consistently before comparison. Preserve detection of meaningful differences in casts, filters, projections and joins. Do not replace semantic validation with simple text comparison.
-
-This mechanism was reproduced offline using the actual comparator; the exact failed live publication request was not replayed.
-
-**Relevant file**
-```text
-services/sttm-builder/app/core/mapping_sql.py
-```
-
-## 4. Partial lineage through derived queries
-
-**Observed:**
-- Notes has partial lineage for `Legacy_Id__c`, `Title__c`, `Description__c` and `Date__c` through its `Core` derived query.
-- Notes’ physical driving table remains unresolved.
-- Agreements has partial lineage for `Legacy_ID__c`, which references output aliases within concatenation/window logic.
-
-**Develop status:** The same parser implementation contains these limitations.
-
-**Recommended fix:** Improve recursive column-dependency resolution through derived SELECTs, CTEs and output-alias expressions. Preserve known expressions even when lineage is incomplete; do not invent a physical driver.
-
-**Relevant file**
-```text
-services/sttm-builder/app/core/sql_parser.py
-```
-
-## 5. Source-resolution readiness causes premature continuation failures
-
-**Observed in UAT:** Business Contacts initially reported unresolved source identities while catalog checks were pending. Once checks completed, continuation succeeded from the same saved upload.
-
-**Develop status:** Develop already distinguishes `unresolvedSourceIdentities` from the broader unresolved/unavailable source-table list. This is an existing improvement and must be retained.
-
-**Recommended fix:** Address remaining asynchronous readiness handling around that distinction:
-- Pending resolution should appear as loading, not a final missing-source result.
-- Continuation readiness should update when metadata arrives.
-- Stale responses should not overwrite newer results.
-- Known identity with unavailable metadata should remain distinct from ambiguous identity or denied access.
-
-The original UAT race has not been reproduced live in develop, so do not assume the entire defect remains unchanged.
-
-**Relevant files**
-```text
-frontend/src/features/dashboard/NewMappingDialog.tsx
-frontend/src/features/sttm/mapping/sql-upload-workspace.ts
-```
-
-## 6. Saved-upload picker intermittently fails
-
-**Exact message**
-```text
-Saved uploads are unavailable.
-```
-
-**Observed in UAT:** Reopening the picker recovered saved uploads. An eight-second UI timeout was observed.
-
-**Develop status:** A matching runtime failure has not been established.
-
-**Recommended fix:** Improve timeout classification and recovery in the saved-upload path. Retain previously loaded results, expose retry without reupload, and prevent older failed requests from replacing newer successful responses. The underlying latency cause remains unconfirmed.
-
-## 7. FIR agent semantic enrichment fails on a Snowflake dependency
-
-**Exact native error**
-```text
-002001 (02000): SQL compilation error:
-Object 'Snowflake database is not installed for this account.
-Anaconda shared repository validation requires SFDB.'
-does not exist or not authorized.
-```
-
-**Affected:** Nine of ten diagnostic uploads.
-
-**Observed stage progression**
-```text
-document_parse                 completed
-pattern_conflict_analysis      completed
-semantic_enrichment            completed
-agent_semantic_enrichment      dead_letter
-recommendation_generation      pending
-search_index_promotion         pending
-```
-
-**Cause:** Package/repository validation fails on the agent-invocation procedure path. This is not an observed LLM timeout. Missing account setup versus execution-context visibility/authorization remains unresolved.
-
-**Develop status:** Relevant FIR procedure/package definitions are shared. However, this specific failure is confirmed in UAT—not necessarily in the DEV account.
-
-**Recommended fix:** Separate the environment repair from application changes:
-- Resolve the package/repository prerequisite or authorization problem affecting `SP_FIR_INVOKE_AGENT`.
-- Improve dependency-error classification and actionable diagnostics.
-- Do not expect deploying application code alone to repair an account-level prerequisite.
-
-**Relevant files**
-```text
-infra/snowflake/fir_system/procedures/sp-fir-invoke-agent.sql
-services/sttm-builder/app/core/target_mapping_patterns.py
-```
-
-## 8. Explicit offline-learning failure hides the actionable cause
-
-**Exact UI error**
-```text
-FIR processing failed for this upload.
-Failed steps: agent semantic enrichment.
-Job reference: ...
-```
-
-**Observed:** Explicit submission returned HTTP 200, reused the existing failed job, and correctly displayed failure. It did not expose the underlying SFDB/Anaconda error.
-
-**Develop status:** Current develop and UAT have the same relevant failure handling. Both recognize nested failed-job status. There is no confirmed unconditional-success defect in these versions.
-
-**Recommended fix:** Return and display a sanitized underlying cause, failed stage, retryability and recommended next action—not only the job reference.
-
-**Relevant files**
-```text
-frontend/src/features/dashboard/NewMappingDialog.tsx
-services/sttm-builder/app/routers/upload.py
-```
-
-## 9. FIR status and progress are misleading
-
-**Observed:**
-- Overall job status is `failed`.
-- Progress is `1`.
-- Warnings are empty.
-- Failed-pattern count is zero despite a dead-letter agent-enrichment item.
-- Submission can return outer `status: queued` alongside a nested failed job.
-
-**Develop status:** Relevant submission and learning-status implementation is shared.
-
-**Cause:** Request acceptance, pattern completion and overall learning readiness are not consistently distinguished.
-
-**Recommended fix:** Separate these states explicitly:
-- Request accepted.
-- Pattern processing completed.
-- Required enrichment completed.
-- Recommendations generated.
-- Search promotion completed.
-- Overall job failed or ready.
-
-Ensure failed required stages affect overall progress/status, and align the response envelope with the existing job’s actual state.
-
-## 10. FIR profiling task times out
-
-**Exact error**
-```text
-Statement reached its statement or warehouse timeout of
-1,800 second(s) and was canceled.
-```
-
-**Affected task**
-```text
-TSK_FIR_PROFILE_FEATURES
-```
-
-**Develop status:** This is an observed UAT execution failure, not proof that the same task times out in DEV.
-
-**Recommended fix:** Identify expensive profiling operations and excessive workload, then optimize or batch them. Increasing the timeout alone does not address the underlying cause.
-
-At the last UAT check, all 16 FIR streams were non-stale and all 12 FIR tasks were enabled. Most latest task executions succeeded. There is no evidence that stream expiry caused the upload-learning failures.
-
----
-
-## Important distinctions
-
-- Upload-triggered learning and publication-triggered learning are separate intended paths—not inherently duplicate processing.
-- Successful task execution does not mean every learning work item succeeded.
-- Successful mapping publication does not mean background learning completed.
-- Develop already improves source-identity handling and blocks unresolved aliases earlier; preserve those changes while fixing the underlying limitations.
-- The repeated-CTE blocker, parser/lineage limitations and publication comparator defect are shared code issues. The SFDB failure and profiling timeout also require environment-specific investigation.
+**Nothing has been applied to develop, pushed, deployed, or changed in UAT.**
