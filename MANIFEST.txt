@@ -1,37 +1,17 @@
-Not yet—the earlier reviews were cancelled. I verified that the ZIP could be extracted safely, but not that its code is safe to push. I’ll now complete the comparison against current develop and run focused checks for the reported fixes and regressions. I won’t push anything during this review.The review found blocking regressions, so **this ZIP is not safe to overwrite onto develop or push as-is**. It removes helpers and store actions still used by the current CTE editor and mapping UI, and it calls a new FIR procedure whose implementation is missing from the ZIP.
+Use develop-integration.patch from the ZIP. I applied it to a clean checkout of ea84dc89 and verified it reproduced the feature commit exactly. The ZIP includes the changed files and the Snowflake deployment files missing from the previous ZIP. I made no remote pushes or client deployments.
+Issue	What changed
+Repeated CTEs blocked target selection	Each reference has its own relation instance, alias, and join bindings. The instances share one CTE definition. I preserved the newer CTE editor helpers, rename propagation, library retention, and validation safeguards.
+WHERE aliases and partial lineage	The parser resolves unambiguous aliases using the query scope and available column metadata. It preserves the uploaded SQL and flags ambiguous cases for review. Lineage now follows more dependencies through CTEs and derived queries.
+Household publication mismatch	The comparison recognizes equivalent date conversions and still catches meaningful SQL differences. Approved corrections also survive single-line INSERT reconstruction.
+Ft Pitt Calls metadata insert	Draft metadata now uses bound parameters for SQL expressions, descriptions, and JSON. This addresses the quoting failure shown in the screenshot. The exact client script still needs a DEV rerun.
+Source checks and saved uploads	Pending checks stay pending while metadata loads. Stale responses cannot replace a newer upload, and users can reopen or retry a saved upload.
+Relationship overrides	Both override fields survive serialization and reopen. Relationships with distinct overrides stay distinct during deduplication.
+FIR execution and status	Offline uploads and mapping publication use the new runner, as does scheduled FIR processing for conversation and feedback evidence. The upload UI shows actionable failure details, and older recommendations cannot make a newer run appear ready.
+FIR profiling timeout	Profiling uses bounded samples and batches column statistics. The client’s task runtime still needs to be measured.
 
-I’ll run targeted checks to confirm the blockers. Some intended fixes look useful, but they’re mixed with changes that would undo existing behavior.**Yes, I’ve now reviewed it and run focused checks. Do not push this ZIP as-is—it introduces confirmed regressions.**
 
-### Blocking problems
+Stored procedures and agents. The ZIP includes SP_FIR_RUN_AGENT_NATIVE, the updated queue and profiling procedures, schema changes, grants, and task definitions. The new runner uses Snowflake’s DATA_AGENT_RUN SQL wrapper for the Cortex Agents Run API so Snowflake tasks can invoke it directly. Active FIR callers in the patch switch away from SP_FIR_INVOKE_AGENT. I changed the FIR invocation prompt to carry the run ID. Agent definitions and model settings were left intact. Snowflake DATA_AGENT_RUN documentation
 
-1. **Breaks existing CTE functionality**
-   - Removes frontend helpers still imported by the CTE editor/pickers.
-   - Removes backend `unwrap_cte_envelope`, still required by derived-source validation.
-   - Reproduced missing-export TypeScript errors and Python `ImportError`.
+Verified locally. 467 focused backend tests passed, along with 10 frontend regression suites, TypeScript checking, and the clean-base patch check. The full application suite and live Snowflake end-to-end tests were outside this verification.
 
-2. **Removes relationship fields still used by the application**
-   - `left_relation_override` and `right_relation_override` disappear.
-   - Reproduced `AttributeError` and loss of those fields during serialization.
-
-3. **FIR fix is incomplete**
-   - Calls a new `SP_FIR_RUN_AGENT_NATIVE` procedure.
-   - Its implementation/deployment SQL is missing from the ZIP.
-   - Scheduled queue and profiling changes expected by the included tests are also missing.
-   - Therefore, the ZIP does **not** establish that the SFDB failure is fixed.
-
-4. **Can discard an approved SQL correction**
-   - INSERT reconstruction regresses to string manipulation.
-   - Reproduced a single-line INSERT retaining its original SELECT instead of the approved replacement.
-
-5. **Overwrites newer protections**
-   - Removes CTE rename propagation and library-retention behavior.
-   - Removes assistant-apply/manual-edit safeguards and validation invalidation.
-   - FIR readiness can count older recommendations as evidence of success for a newer run—identified by code review.
-
-### Verification
-
-The two focused FIR test files produced **27 passes and 3 failures**. Additional isolated checks reproduced the import, relationship-field, INSERT-rebuild and frontend-export problems. No full application suite was run.
-
-**Some intended fixes look useful**, including repeated-CTE representation, lineage improvements and date-conversion comparison. But they need selective integration without the rollback changes, plus the missing FIR infrastructure files.
-
-**Nothing has been applied to develop, pushed, deployed, or changed in UAT.**
+Client DEV and UAT. Deploy the included Snowflake changes and verify the app and task roles can invoke the agent and its tools. Replay Ft Pitt Calls, Household publication, offline learning, and chatbot conversation and response feedback. Confirm each FIR path reaches the expected outcome and check the profiling task history before retiring the legacy bridge object.
