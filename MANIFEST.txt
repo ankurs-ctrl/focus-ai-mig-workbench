@@ -1,17 +1,44 @@
-Use develop-integration.patch from the ZIP. I applied it to a clean checkout of ea84dc89 and verified it reproduced the feature commit exactly. The ZIP includes the changed files and the Snowflake deployment files missing from the previous ZIP. I made no remote pushes or client deployments.
-Issue	What changed
-Repeated CTEs blocked target selection	Each reference has its own relation instance, alias, and join bindings. The instances share one CTE definition. I preserved the newer CTE editor helpers, rename propagation, library retention, and validation safeguards.
-WHERE aliases and partial lineage	The parser resolves unambiguous aliases using the query scope and available column metadata. It preserves the uploaded SQL and flags ambiguous cases for review. Lineage now follows more dependencies through CTEs and derived queries.
-Household publication mismatch	The comparison recognizes equivalent date conversions and still catches meaningful SQL differences. Approved corrections also survive single-line INSERT reconstruction.
-Ft Pitt Calls metadata insert	Draft metadata now uses bound parameters for SQL expressions, descriptions, and JSON. This addresses the quoting failure shown in the screenshot. The exact client script still needs a DEV rerun.
-Source checks and saved uploads	Pending checks stay pending while metadata loads. Stale responses cannot replace a newer upload, and users can reopen or retry a saved upload.
-Relationship overrides	Both override fields survive serialization and reopen. Relationships with distinct overrides stay distinct during deduplication.
-FIR execution and status	Offline uploads and mapping publication use the new runner, as does scheduled FIR processing for conversation and feedback evidence. The upload UI shows actionable failure details, and older recommendations cannot make a newer run appear ready.
-FIR profiling timeout	Profiling uses bounded samples and batches column statistics. The client’s task runtime still needs to be measured.
+I’ll review the new ZIP and its `develop-integration.patch` against current develop, recheck the previous blockers, and verify the included FIR deployment changes. If the review and focused checks pass, I’ll apply the patch locally—not overwrite files wholesale. I won’t push or deploy to DEV or UAT in this step.The new ZIP includes the missing FIR files and restores several earlier helpers, but its stated base is different from our GitHub develop. The patch fails to apply in 10 files, and copying the supplied full files would still remove current CTE-library and review safeguards.
 
+The review also found problems in the FIR deployment path. I’m checking the most concrete blockers before deciding whether to integrate it. Nothing has been applied to develop.**Reviewed the new ZIP. It is improved, but still not safe to integrate into current develop. I have not applied it.**
 
-Stored procedures and agents. The ZIP includes SP_FIR_RUN_AGENT_NATIVE, the updated queue and profiling procedures, schema changes, grants, and task definitions. The new runner uses Snowflake’s DATA_AGENT_RUN SQL wrapper for the Cortex Agents Run API so Snowflake tasks can invoke it directly. Active FIR callers in the patch switch away from SP_FIR_INVOKE_AGENT. I changed the FIR invocation prompt to carry the run ID. Agent definitions and model settings were left intact. Snowflake DATA_AGENT_RUN documentation
+### What is fixed
+- Missing native FIR runner and infrastructure files are now included.
+- CTE helper exports, relationship overrides and AST-based INSERT reconstruction are restored.
+- **30 focused FIR checks passed**, including the three checks that failed with the previous ZIP.
 
-Verified locally. 467 focused backend tests passed, along with 10 frontend regression suites, TypeScript checking, and the clean-base patch check. The full application suite and live Snowflake end-to-end tests were outside this verification.
+### Remaining blockers
 
-Client DEV and UAT. Deploy the included Snowflake changes and verify the app and task roles can invoke the agent and its tools. Replay Ft Pitt Calls, Household publication, offline learning, and chatbot conversation and response feedback. Confirm each FIR path reaches the expected outcome and check the profiling task history before retiring the legacy bridge object.
+1. **Different integration baseline**
+   - The ZIP targets `ea84dc89`; current GitHub develop is `56e249c`.
+   - `git apply --check` fails in **10 files**.
+   - Supplied full files would remove newer changes—not merely resolve patch conflicts.
+
+2. **Frontend compilation regressions**
+   - `stageDeepTransformationReview` is missing while existing code imports it.
+   - `ChatMessage.createdAt` is removed while existing code accesses it.
+   - Isolated TypeScript checks reproduced both errors; baseline controls passed.
+
+3. **CTE and mapping safeguards still regress**
+   - Library retention and parts of derived-editor self-join handling are lost.
+   - Manual-edit/review safeguards are removed.
+   - Source sampling switches away from the approved query.
+   - Existing multi-clause alias-preservation behavior is not fully retained.
+
+4. **Native FIR task cannot deploy correctly through the current bootstrap**
+   - The installed SQL splitter divides its `DECLARE … BEGIN … END` body into **six separate statements**.
+   - This was reproduced directly—not just inferred.
+
+5. **Deployment wiring still needs correction**
+   - A grant references an obsolete procedure signature.
+   - The modular deployment path has missing substitutions/keepalive wiring and can resume tasks before grants.
+
+6. **FIR success verification remains incomplete**
+   - The runner does not fully inspect failed/rejected tool results.
+   - Repeated-CTE definition links are not preserved by every backend reconstruction path.
+
+### Recommendation
+
+Have Codex **reconcile the patch against the actual current GitHub develop**, preserve its existing behavior, and correct the deployment blockers. The reported 467 passing checks on its own baseline do not establish compatibility with ours.
+
+**Only the review copy was extracted. Develop remains clean; nothing was pushed or deployed, and UAT is unchanged.**
