@@ -1,133 +1,50 @@
-Yes. Give Codex the following—it refers only to its accessible repository, not ZIPs or unavailable commits.
+I pulled the latest CodeCommit `develop`, addressed CoCo’s 12 findings, tested the fixes against both repositories, and synced the changes to GitHub.
 
----
+### Repository status
 
-## SQL upload and FIR issues to address
+| Repository | Branch | Commit |
+|---|---|---|
+| CodeCommit | Latest team `develop` | `2a6b2b29` |
+| CodeCommit | `feature/sql-upload-fir-verification` | `a000e7b2` |
+| GitHub | **`develop`** | `944aae9` |
 
-Repository: **https://github.com/ankurs-ctrl/bbi-mig-ai-workbench.git**
+The team’s latest CodeCommit change removed the dismiss popup after mapping publication. I preserved it and kept the FIR corrections on the feature branch.
 
-These issues were observed in the workbench or identified during source review. **Check which fixes already exist in this repository; retain working fixes rather than replacing them.**
+**CoCo can now review [GitHub develop directly](https://github.com/ankurs-ctrl/bbi-mig-ai-workbench/tree/develop).** It contains the reconciled fixes.
 
-### 1. Repeated references to one CTE block SQL upload
+### CoCo findings
 
-Observed error:
+| # | Issue | Resolution |
+|---|---|---|
+| 1 | Repeated CTE references | Preserved shared definitions and independent aliases through parsing, editing and persistence. |
+| 2 | Older upload receipts overwrite WHERE bindings | Fixed freshness-aware merging. |
+| 3 | Mismatched reference responses | Added asset, project, request and processing-generation validation. |
+| 4 | Missing source metadata | Enforced independent source-identity validation. |
+| 5 | SQL semantics and publication | Retained structural SQL comparison, INSERT reconstruction and approved-query sampling. |
+| 6 | FIR invocation failures | Native Cortex invocation path retained with prerequisite diagnostics. |
+| 7 | False FIR completion | Required persisted, verified outcomes before completing agent work. |
+| 8 | Reuse and no-change outcomes | Added explicit, verifiable outcomes for both. |
+| 9 | Publication evidence | Carried project, STTM and publication-version identities into FIR processing. |
+| 10 | Deployment wiring | Corrected procedure signatures, grants, dependencies and task activation order. |
+| 11 | FIR tool scope | Restricted tools to server-admitted evidence for the active invocation. |
+| 12 | Profiling timeouts | Bounded each run to 10 tables with rotating selection and limited relationship probes. |
 
-```text
-Repeated derived sources require separate relation-instance controls.
-SQL is unchanged; no partial graph was applied.
-```
+### Testing
 
-**Required fix:** represent one shared CTE definition with separate relation instances, each retaining its own alias and join predicates.
+| Verification | CodeCommit | GitHub client baseline |
+|---|---:|---:|
+| Focused backend tests | 374 passed | 327 passed |
+| Frontend regression suites | 10 passed | 9 passed |
+| TypeScript | Passed | Passed |
 
-Preserve definition links and instance identity through workspace construction, backend canonicalization, SQL generation, SQL-to-UI parsing, and save/reopen. Parsing must receive the shared SQL definitions, not only occurrence nodes containing no SQL.
+Snowflake deployment dry runs, procedure signatures, grant definitions and patch reproducibility also passed.
 
-### 2. Resolved WHERE bindings are overwritten by older upload receipts
+### Agent changes and client verification
 
-Reference resolution can produce a valid `source_where_binding` / `bound_where_sql`, then a later status receipt replaces it with older parsing results.
+`AGT_FIR_SYSTEM` now has scoped tools for reading evidence, persisting learning and recording verified no-change decisions. The changes require deployment of the updated FIR agent specification, procedures, tables, grants and tasks.
 
-**Required fix:** preserve authoritative bindings and their diagnostics together for the same upload generation. Use freshness-aware merging so older status data cannot undo resolved references.
+Live Snowflake verification remains pending in client DEV and UAT, particularly SFDB availability for Python-based FIR tools and actual task execution.
 
-Relevant areas: `NewMappingDialog.tsx`, `sql-bundle-review-panel.tsx`.
+**[Download the latest verified ZIP](</Users/ankurshome/Desktop/storage/Mr-Bucky/deliverables/sql-upload-fir-dec17-final-944aae9.zip>)**
 
-### 3. Reference responses need identity validation
-
-Request-aware callbacks alone are insufficient if the poller labels every response with the requested identity.
-
-**Required fix:** validate response asset, upload-request and project identifiers before updating state. Ignore stale or mismatched responses. Extend the response contract if necessary.
-
-This was reproduced using mocked mismatched responses; it does not establish that the server returns another upload’s data.
-
-### 4. Missing reference metadata can bypass source-identity checks
-
-An unresolved source must not slip through merely because `table_references` is absent.
-
-**Required fix:** independently check unresolved source identities before applying a workspace. Distinguish:
-- An identity that cannot be resolved.
-- A resolved identity whose metadata checks are still pending.
-
-Pending metadata should not unnecessarily discard an otherwise valid editable draft.
-
-### 5. Preserve SQL semantics during parsing, editing and publication
-
-Observed publication comparison issue: equivalent `TRY_TO_DATE` expressions can acquire different SQLGlot `TryCast.safe` metadata after serialization and be rejected as different.
-
-**Required fixes:**
-- Canonicalize only proven-equivalent date-conversion representations; keep meaningful expression differences detectable.
-- Reconstruct INSERT queries structurally, including single-line SQL—not by searching for `"\nSELECT"`.
-- Preserve original SQL when alias ownership or graph conversion cannot be proven.
-- Do not silently lose WHERE, GROUP BY, ORDER BY, joins or CTE clauses.
-- Run source-value sampling against the approved preview query scope.
-
-Relevant areas: `mapping_sql.py`, `sql_parser.py`, `query_scope_contract.py`.
-
-### 6. FIR agent enrichment fails after upload
-
-Observed failure at `agent_semantic_enrichment`:
-
-```text
-002001 (02000): SQL compilation error:
-Object 'Snowflake database is not installed for this account.
-Anaconda shared repository validation requires SFDB.'
-does not exist or not authorized.
-```
-
-Parsing/enrichment stages completed, but agent work dead-lettered and downstream learning remained incomplete. Enabled tasks and non-stale streams did not prove successful learning.
-
-**Required fix:** provide a consistent supported agent-invocation path for upload, publication and scheduled processing, with actionable prerequisite diagnostics. If using a native SQL runner, include its schema, procedures, grants and deployment dependencies.
-
-Do not assume this removes prerequisites from Python-based tools or queue procedures. The original account prerequisite-versus-visibility cause remains unverified.
-
-### 7. FIR completion must prove the required work occurred
-
-A nonempty text response without an explicit error is not sufficient proof of successful learning.
-
-**Required fix:** inspect terminal status and nested tool results, then verify required persisted outcomes before completing agent work. Failed, rejected, cancelled or timed-out execution must not become success.
-
-Bind persisted outcomes to the invocation using trustworthy provenance, not only model-authored run identifiers.
-
-### 8. Support verified reuse and no-change outcomes
-
-Requiring a newly created recommendation from every invocation leaves legitimate reuse/no-change runs indefinitely `verification_pending`.
-
-**Required fix:** record explicit, verifiable outcomes for newly persisted learning, reuse and no-change. Do not treat every empty result as success, and do not allow unrelated historical recommendations to satisfy the current run.
-
-### 9. Link publication evidence to the correct learning scope
-
-Publication capture and verification do not consistently carry the identities required by project-scoped processing.
-
-**Required fix:** preserve project, STTM and publication-version identity throughout evidence capture, job creation, agent invocation and verification. Publication verification must not depend solely on SQL-upload asset or pattern identifiers.
-
-Successful publication and completed learning must remain distinct statuses.
-
-### 10. Keep FIR deployment complete and safe
-
-Ensure the modular deployment:
-- Preserves complete scripting task bodies through the client statement splitter.
-- Uses current procedure signatures in grants.
-- Installs and resumes keepalive correctly.
-- Resolves semantic-registry placeholders.
-- Installs dependencies and grants before resuming tasks.
-- Preserves stream offsets and existing learning data.
-- Makes standalone deployment fail clearly when prerequisites are missing.
-
-Retain these corrections if already present. Do not substitute a historical combined deployment that recreates learning tables.
-
-### 11. Enforce scope inside FIR tools
-
-Project/job scope passed in an agent prompt is not an authorization boundary.
-
-**Required fix:** enforce allowed scope in tool reads and writes, using authenticated context and persisted job scope. A caller-rights wrapper alone does not constrain owner-rights tools with optional filters.
-
-### 12. Bound profiling work
-
-A profiling task previously hit its 1,800-second timeout.
-
-**Required fix:** retain batched column profiling and bounded samples, while also controlling the total tables/project scope processed per run. A row limit alone does not prove bounded total scanning or workload.
-
-### Preserve existing behavior
-
-Keep Deep review actions, chat timestamps, relationship overrides, manual-edit safeguards, approved sampling scope and unrelated repository changes. Do not restore intentionally removed CTE UI features merely to implement shared-definition support.
-
----
-
-**I have not inspected the new repository directly, so this is an issue-and-recommendation handoff—not a claim that every defect remains in its current contents.**
+The ZIP contains patches tied to their exact CodeCommit and GitHub baselines. All three were verified to reproduce their respective committed trees.
